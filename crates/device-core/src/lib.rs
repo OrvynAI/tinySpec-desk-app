@@ -1,0 +1,313 @@
+//! Platform-independent interfaces for statically registered device drivers.
+
+use std::{error::Error, future::Future, pin::Pin, time::Duration};
+
+pub type DeviceError = Box<dyn Error + Send + Sync>;
+pub type DeviceTask<'a, T> = Pin<Box<dyn Future<Output = Result<T, DeviceError>> + Send + 'a>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    pub model: String,
+    pub serial_number: Option<String>,
+    pub firmware_version: Option<String>,
+    pub protocol_version: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    Spectrum,
+    Color,
+    Illuminance,
+    Ultraviolet,
+    AmbientLight,
+    Flicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpectrumUnit {
+    RawCounts,
+    RelativeIntensity,
+    WattsPerSquareMeterPerNanometer,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spectrum {
+    pub wavelength_nm: Vec<f64>,
+    pub values: Vec<f64>,
+    pub unit: SpectrumUnit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpectrumFrame {
+    pub timestamp_ms: u32,
+    pub integration_us: u32,
+    pub gain_milli: u32,
+    pub flags: u32,
+    pub spectrum: Spectrum,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetricValue {
+    Color {
+        cct_k: Option<u32>,
+        xy: Option<[f64; 2]>,
+        ra: Option<f64>,
+        ra_direct: bool,
+        ra_diagnostic: bool,
+        calibration_id: Option<u32>,
+        tcs_lux: Option<f64>,
+        selected_counts: Option<u32>,
+        planck_distance_micro: Option<u32>,
+        reference_distance_micro: Option<u32>,
+        reference_k: Option<u32>,
+        diagnostic_status: Option<u32>,
+    },
+    Illuminance {
+        lux: Option<f64>,
+    },
+    AmbientLight {
+        counts: u32,
+        integration_us: u32,
+        gain_milli: u32,
+    },
+    Ultraviolet {
+        counts: u32,
+        integration_us: u32,
+        gain_milli: u32,
+    },
+    Flicker {
+        frequency_hz: Option<f64>,
+        modulation_percent: Option<f64>,
+        status: Option<u32>,
+        legacy_status: Option<u32>,
+        sample_rate_hz: Option<f64>,
+        sample_count: Option<u32>,
+        window_us: Option<u32>,
+        peak_energy_percent: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetricReading {
+    Sample {
+        timestamp_ms: u32,
+        flags: u32,
+        value: MetricValue,
+    },
+    SensorError(i8),
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlickerWaveform {
+    pub timestamp_ms: u32,
+    pub counts: Vec<u16>,
+}
+
+#[derive(Clone)]
+pub enum ManagementRequest {
+    Capabilities,
+    ReadSettings,
+    SetField(u32, u32),
+    SetPageOrder(Vec<u8>),
+    ResetSettings,
+    RecorderStatus,
+    ReadPower,
+    ReadWifiProfiles,
+    ReadWifiStatus,
+    ForgetWifi,
+    SaveWifiProfile {
+        ssid: Vec<u8>,
+        password: Vec<u8>,
+    },
+    RemoveWifiProfile(Vec<u8>),
+    ConnectSavedWifi,
+    FlashControl {
+        op: u8,
+        config: Option<Vec<u8>>,
+    },
+    DisplayPreference {
+        kind: u8,
+        value: Option<u8>,
+    },
+    ConfigureRecorder(u32, u32),
+    ReadRecorder {
+        batch: u32,
+        row: u32,
+        second_half: bool,
+    },
+    PrepareRecorder,
+    StartRecorder,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub enum RuntimeQuery {
+    RuntimeInfo = 1,
+    Identity = 2,
+    BootInfo = 3,
+    Description = 4,
+    AppInfo = 0x40,
+    RemotePage = 0x68,
+    Board = 0x50,
+    Metrics = 0x51,
+    Backlight = 0x53,
+    Spectrum = 0x55,
+    LightQuality = 0x56,
+    ModelDiagnostics = 0x57,
+    Plant = 0x58,
+    DisplaySettings = 0x5b,
+    SensorCache = 0x5e,
+    Key = 0x5f,
+    UsbStatus = 0x60,
+    Calibration = 0x61,
+    SamplingStatus = 0x62,
+    Power = 0x65,
+    CommandCapabilities = 0x66,
+    Settings = 0x67,
+}
+
+pub const RUNTIME_QUERY_MAX: usize = 964;
+
+/// One open transport endpoint. Implementations define the byte-stream or
+/// message semantics required by their driver.
+pub trait Transport: Send {
+    fn write<'a>(&'a mut self, bytes: &'a [u8], timeout: Duration) -> DeviceTask<'a, ()>;
+    fn read(&mut self, timeout: Duration) -> DeviceTask<'_, Vec<u8>>;
+    fn close(&mut self) -> DeviceTask<'_, ()>;
+}
+
+/// Native Runtime query links (USB OIAP and Wi-Fi HTTP).
+#[derive(Debug)]
+pub struct RuntimeReply {
+    pub status: u8,
+    pub data: Vec<u8>,
+}
+
+pub trait RuntimeTransport: Send {
+    fn query<'a>(
+        &'a mut self,
+        command: u8,
+        argument: &'a [u8],
+        timeout: Duration,
+    ) -> DeviceTask<'a, RuntimeReply>;
+
+    /// Native sensor records use the same 24 little-endian words as GATT.
+    fn sensor(&mut self, kind: u8, timeout: Duration) -> DeviceTask<'_, RuntimeReply> {
+        Box::pin(async move { self.query(0x5e, &[kind], timeout).await })
+    }
+
+    fn capabilities(&self) -> &[Capability];
+    fn close(&mut self) -> DeviceTask<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// An open, identified device. Dropping a session must release its endpoint
+/// and cancel outstanding work even when explicit disconnect is skipped.
+pub trait DeviceSession: Send {
+    fn identity(&self) -> &DeviceIdentity;
+    fn capabilities(&self) -> &[Capability];
+    /// Returns None while a connected device has no complete frame.
+    fn acquire_spectrum(&mut self, timeout: Duration) -> DeviceTask<'_, Option<SpectrumFrame>>;
+    fn read_metric(
+        &mut self,
+        _metric: Capability,
+        _timeout: Duration,
+    ) -> DeviceTask<'_, MetricReading> {
+        Box::pin(async { Ok(MetricReading::Unsupported) })
+    }
+    fn read_flicker_waveform(
+        &mut self,
+        _timeout: Duration,
+    ) -> DeviceTask<'_, Option<FlickerWaveform>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn manage(
+        &mut self,
+        _request: ManagementRequest,
+        _timeout: Duration,
+    ) -> DeviceTask<'_, Vec<u8>> {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Device management unavailable",
+            )
+            .into())
+        })
+    }
+    fn query_runtime(
+        &mut self,
+        _query: RuntimeQuery,
+        _argument: Option<u8>,
+        _timeout: Duration,
+    ) -> DeviceTask<'_, Vec<u8>> {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Runtime queries unavailable",
+            )
+            .into())
+        })
+    }
+    fn request_sampling_window(
+        &mut self,
+        _mask: u8,
+        _duration_100ms: u8,
+        _timeout: Duration,
+    ) -> DeviceTask<'_, ()> {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Background sampling window unavailable",
+            )
+            .into())
+        })
+    }
+    fn disconnect(self: Box<Self>) -> DeviceTask<'static, ()>;
+}
+
+pub trait DeviceDriver: Send + Sync {
+    fn id(&self) -> &'static str;
+
+    /// Returns None when the endpoint does not identify as a supported device.
+    fn probe<'a>(
+        &'a self,
+        transport: &'a mut dyn Transport,
+        timeout: Duration,
+    ) -> DeviceTask<'a, Option<DeviceIdentity>>;
+
+    /// Revalidates endpoint identity and negotiates capabilities.
+    fn connect(
+        &self,
+        transport: Box<dyn Transport>,
+        timeout: Duration,
+    ) -> DeviceTask<'_, Box<dyn DeviceSession>>;
+}
+
+#[derive(Default)]
+pub struct DriverRegistry {
+    drivers: Vec<Box<dyn DeviceDriver>>,
+}
+
+impl DriverRegistry {
+    pub fn register(&mut self, driver: Box<dyn DeviceDriver>) -> Result<(), &'static str> {
+        let id = driver.id();
+        if self.get(id).is_some() {
+            return Err(id);
+        }
+        self.drivers.push(driver);
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&dyn DeviceDriver> {
+        self.drivers
+            .iter()
+            .map(Box::as_ref)
+            .find(|driver| driver.id() == id)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.drivers.iter().map(|driver| driver.id())
+    }
+}

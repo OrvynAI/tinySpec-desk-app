@@ -1,0 +1,105 @@
+:root {
+  color-scheme: light;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  /* Surface hierarchy */
+  --bg-canvas: #f2f4f8;
+  --bg-rail: #f8f9fc;
+  --bg-surface: #ffffff;
+  --bg-surface-alt: #f5f7fb;
+  --bg-well: #f8fafd;
+  --bg-hover: #eef2f8;
+  --bg-overlay: rgba(15, 23, 42, 0.36);
+
+  /* Borders & dividers */
+  --border-subtle: #e2e8f0;
+  --border-default: #cbd5e1;
+  --border-strong: #94a3b8;
+  --grid-line: #e2e8f0;
+
+  /* Text hierarchy (>= 4.5:1 on surfaces) */
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #5b697d;
+
+  /* Semantic accents */
+  --accent: #1d5fd6;
+  --accent-hover: #174eb4;
+  --accent-soft: #e8f0fe;
+  --accent-border: #b6d0fb;
+  --on-accent: #ffffff;
+
+  --success: #0d7a52;
+  --success-soft: #e6f6ef;
+  --success-border: #a7e2c8;
+
+  --warning: #a14d08;
+  --warning-soft: #fef3e2;
+  --warning-border: #f5cb8d;
+
+  --danger: #be123c;
+  --danger-soft: #ffe8ee;
+  --danger-border: #f8b4c4;
+
+  /* Elevation & shape */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 12px rgba(15, 23, 42, 0.03);
+  --shadow-lg: 0 12px 36px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+
+  --topbar-height: 54px;
+  --rail-width: 216px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surface hierarchy */
+  --bg-canvas: #0b1018;
+  --bg-rail: #0f1520;
+  --bg-surface: #151d2c;
+  --bg-surface-alt: #1a2436;
+  --bg-well: #0e141f;
+  --bg-hover: #1f2b40;
+  --bg-overlay: rgba(2, 6, 14, 0.65);
+
+  /* Borders & dividers */
+  --border-subtle: #222e43;
+  --border-default: #2e3d56;
+  --border-strong: #465878;
+  --grid-line: #1e2a3e;
+
+  /* Text hierarchy (>= 4.5:1 on surfaces) */
+  --text-primary: #f1f5fb;
+  --text-secondary: #b6c5dc;
+  --text-muted: #93a6c2;
+
+  /* Semantic accents */
+  --accent: #6ea8ff;
+  --accent-hover: #8bb9ff;
+  --accent-soft: #1b2d4a;
+  --accent-border: #2e4e80;
+  --on-accent: #09172e;
+
+  --success: #5ce0a8;
+  --success-soft: #112e26;
+  --success-border: #1e5645;
+
+  --warning: #f9be6b;
+  --warning-soft: #312412;
+  --warning-border: #63461f;
+
+  --danger: #fb7185;
+  --danger-soft: #361622;
+  --danger-border: #6b253a;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 16px 42px rgba(0, 0, 0, 0.52);
+}

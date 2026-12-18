@@ -1,0 +1,26 @@
+{
+  "identifier": "measurement",
+  "description": "TinySpec acquisition from the local main window",
+  "windows": ["main"],
+  "permissions": [
+    "allow-scan-tinyspec",
+    "allow-check-sdk-releases",
+    "allow-list-usb-update-targets",
+    "allow-install-sdk-runtime-usb",
+    "allow-install-sdk-app-usb",
+    "allow-install-sdk-app-wifi",
+    "allow-install-sdk-app-ble",
+    "allow-query-device",
+    "allow-set-device-page",
+    "allow-request-sampling-window",
+    "allow-manage-tinyspec",
+    "allow-connect-tinyspec",
+    "allow-read-live-spectrum",
+    "allow-read-live-metric",
+    "allow-read-flicker-waveform",
+    "allow-disconnect-tinyspec",
+    "core:window:allow-set-theme",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

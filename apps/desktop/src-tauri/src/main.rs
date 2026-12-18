@@ -1,0 +1,70 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod measurement;
+mod queries;
+mod releases;
+
+use device_core::DriverRegistry;
+use measurement::{
+    connect_tinyspec, disconnect_tinyspec, manage_tinyspec, read_flicker_waveform,
+    read_live_metric, read_live_spectrum, scan_tinyspec, MeasurementState,
+};
+use tauri::Manager;
+
+fn main() {
+    let mut drivers = DriverRegistry::default();
+    drivers
+        .register(Box::new(tinyspec_driver::TinySpecDriver))
+        .expect("duplicate TinySpec driver registration");
+
+    tauri::Builder::default()
+        .manage(drivers)
+        .manage(releases::UpgradeLock::default())
+        .manage(
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("initialize TinySpec Wi-Fi client"),
+        )
+        .manage(MeasurementState::default())
+        .invoke_handler(tauri::generate_handler![
+            scan_tinyspec,
+            releases::check_sdk_releases,
+            releases::list_usb_update_targets,
+            releases::install_sdk_runtime_usb,
+            releases::install_sdk_app_usb,
+            releases::install_sdk_app_wifi,
+            releases::install_sdk_app_ble,
+            queries::query_device,
+            queries::set_device_page,
+            queries::request_sampling_window,
+            manage_tinyspec,
+            connect_tinyspec,
+            read_live_spectrum,
+            read_live_metric,
+            read_flicker_waveform,
+            disconnect_tinyspec
+        ])
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let handle = app.handle().clone();
+                let closing_window = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let handle = handle.clone();
+                        let closing_window = closing_window.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = disconnect_tinyspec(handle.state::<MeasurementState>()).await;
+                            let _ = closing_window.destroy();
+                        });
+                    }
+                });
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("failed to run XANJEE TinySpec Studio");
+}

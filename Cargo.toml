@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "apps/desktop/src-tauri",
+    "crates/device-core",
+    "crates/optics-core",
+    "crates/transports",
+    "crates/drivers/tinyspec",
+    "crates/measurement-service",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
