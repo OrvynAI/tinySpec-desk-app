@@ -167,14 +167,13 @@ mod reconstruction_tests {
     }
 }
 
-/// SHSE-UV daylight model from firmware dad802b. The reported UVI is confined
-/// to the observed equivalent-count interval. The equivalent count itself is
-/// available for any exposure accepted by the instrument's normalization.
+/// SHSE-UV daylight model from firmware e064df8. Outside the observed
+/// equivalent-count interval (6467..=11500), UVI is an unvalidated extrapolation.
 pub fn estimate_daylight_uv(
     raw: u32,
     gain_milli: u32,
     integration_us: u32,
-) -> Option<(u32, Option<u32>)> {
+) -> Option<(Option<u32>, u32)> {
     if raw > 0xfffff || gain_milli % 1000 != 0 || integration_us % 1000 != 0 {
         return None;
     }
@@ -184,15 +183,15 @@ pub fn estimate_daylight_uv(
         return None;
     }
     let exposure = gain * ms;
-    if 7200 % exposure != 0 || 7200 / exposure > 288 {
+    if 7200 % exposure != 0 {
         return None;
     }
-    let equivalent = raw * (7200 / exposure);
-    let tenths = (6467..=11500).contains(&equivalent).then(|| {
-        let scaled = u64::from(equivalent) * 792_957_262;
-        ((scaled.saturating_sub(4_531_311_458_461) + 50_000_000_000) / 100_000_000_000) as u32
-    });
-    Some((equivalent, tenths))
+    let ratio = 7200 / exposure;
+    let equivalent = u64::from(raw) * u64::from(ratio);
+    let scaled = equivalent * 792_957_262;
+    let tenths = ((scaled.saturating_sub(4_531_311_458_461) + 50_000_000_000)
+        / 100_000_000_000) as u32;
+    Some(((ratio <= 288).then(|| equivalent as u32), tenths))
 }
 
 #[cfg(test)]
@@ -203,13 +202,20 @@ mod daylight_uv_tests {
     fn matches_daylight_model_within_its_observed_interval() {
         assert_eq!(
             estimate_daylight_uv(7000, 18000, 400000),
-            Some((7000, Some(10)))
+            Some((Some(7000), 10))
         );
         assert_eq!(
             estimate_daylight_uv(3500, 9000, 400000),
-            Some((7000, Some(10)))
+            Some((Some(7000), 10))
         );
-        assert_eq!(estimate_daylight_uv(100, 18000, 400000), Some((100, None)));
+        assert_eq!(
+            estimate_daylight_uv(100, 18000, 400000),
+            Some((Some(100), 0))
+        );
+        assert_eq!(
+            estimate_daylight_uv(12000, 18000, 400000),
+            Some((Some(12000), 50))
+        );
         assert_eq!(estimate_daylight_uv(7000, 18100, 400000), None);
     }
 }

@@ -45,12 +45,13 @@ const {
 
 const { showNir } = useSpectrumDisplay()
 const selectedChartTab = ref<'spectrum' | 'raw'>('spectrum')
+const rawFallback = computed(() => Boolean(visibleFrame.value && !spectrumPoints.value.length))
 const chartTab = computed({
-  get: () => showNir.value ? 'raw' : selectedChartTab.value,
+  get: () => showNir.value || rawFallback.value ? 'raw' : selectedChartTab.value,
   set: tab => { selectedChartTab.value = tab },
 })
 const displayedPeak = computed(() => {
-  if (!showNir.value) return peakWavelengthNm.value
+  if (chartTab.value === 'spectrum') return peakWavelengthNm.value
   if (visibleFrame.value?.flags && (visibleFrame.value.flags & 1)) return null
   const peak = rawPoints.value.reduce<[number, number] | null>(
     (best, point) => !best || point[1] > best[1] ? point : best, null,
@@ -109,7 +110,7 @@ function exportJson() {
     held: Boolean(heldFrame.value),
     device: instrument.value ?? null,
     spectrum: {
-      source: 'device-reported-raw-and-host-pchip',
+      source: 'device-reported',
       timestampMs: frame.timestampMs,
       integrationUs: frame.integrationUs,
       gainMilli: frame.gainMilli,
@@ -130,7 +131,8 @@ function exportJson() {
 function exportCsv() {
   const frame = visibleFrame.value
   if (!frame) return
-  const isRaw = chartTab.value === 'raw' || !spectrumPoints.value.length
+  const isRaw = chartTab.value === 'raw'
+  if (!isRaw && !spectrumPoints.value.length) return
   const rows = isRaw
     ? ['wavelength_nm,raw_counts', ...rawPoints.value.map(([nm, c]) => `${nm},${c}`)]
     : ['wavelength_nm,relative_intensity', ...spectrumPoints.value.map(([nm, v]) => `${nm},${v.toFixed(6)}`)]
@@ -270,8 +272,8 @@ function exportCsv() {
             </span>
           </div>
           <p class="panel-subtitle">
-            <template v-if="chartTab === 'spectrum'">{{ copy.spectrum.hostEstimate }}</template>
-            <template v-else>{{ copy.spectrum.deviceReported }} · {{ showNir ? copy.spectrum.nirRangeNote : copy.spectrum.nirNote }}</template>
+            <template v-if="chartTab === 'spectrum'">{{ copy.spectrum.firmwareEstimate }}</template>
+            <template v-else>{{ copy.spectrum.deviceReported }} · {{ rawFallback ? copy.spectrum.noEstimate : showNir ? copy.spectrum.nirRangeNote : copy.spectrum.nirNote }}</template>
           </p>
         </div>
 
@@ -281,9 +283,9 @@ function exportCsv() {
               type="button"
               role="tab"
               :aria-selected="chartTab === 'spectrum'"
-              :disabled="showNir"
+              :disabled="showNir || rawFallback"
               @click="chartTab = 'spectrum'"
-            >{{ copy.spectrum.reconstructed }}</button>
+            >{{ copy.spectrum.instrumentSpd }}</button>
             <button
               type="button"
               role="tab"
@@ -305,7 +307,7 @@ function exportCsv() {
             {{ heldFrame ? copy.spectrum.resume : copy.spectrum.hold }}
           </button>
 
-          <button type="button" class="btn btn-sm" :disabled="!visibleFrame" @click="exportCsv">
+          <button type="button" class="btn btn-sm" :disabled="!visibleFrame || (chartTab === 'spectrum' && !spectrumPoints.length)" @click="exportCsv">
             <Download :size="13" aria-hidden="true" />
             CSV
           </button>
@@ -319,7 +321,7 @@ function exportCsv() {
       <div class="plot-well">
         <MeasurementChart
           v-if="chartTab === 'spectrum'"
-          kind="spectrum"
+          kind="firmwareSpectrum"
           :points="spectrumPoints"
           :peak-nm="peakWavelengthNm"
           :theme="theme"
@@ -328,9 +330,9 @@ function exportCsv() {
         />
         <MeasurementChart
           v-else
-          :kind="showNir ? 'rawSpectrum' : 'raw'"
+          :kind="showNir || rawFallback ? 'rawSpectrum' : 'raw'"
           :points="rawPoints"
-          :peak-nm="showNir ? displayedPeak : null"
+          :peak-nm="showNir || rawFallback ? displayedPeak : null"
           :theme="theme"
           :x-label="copy.spectrum.nominalWavelength"
           :y-label="copy.spectrum.counts"

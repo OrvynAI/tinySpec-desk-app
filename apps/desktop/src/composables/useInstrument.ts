@@ -214,6 +214,7 @@ const peakWavelengthNm = computed<number | null>(() => {
   let bestNm = pts[0][0]
   let bestVal = pts[0][1]
   for (const [nm, val] of pts) {
+    if ((nm - 380) % 8 !== 0) continue
     if (val > bestVal) {
       bestVal = val
       bestNm = nm
@@ -427,8 +428,10 @@ async function pollLoop(generation: number) {
         const frame = await readLiveSpectrum()
         if (pageCurrent()) {
           if (frame) {
+            if (frame.timestampMs !== spectrum.value?.timestampMs) {
+              lastFrameAt = performance.now()
+            }
             spectrum.value = frame
-            lastFrameAt = performance.now()
           }
           stale.value = performance.now() - lastFrameAt >= 7000
         }
@@ -641,10 +644,12 @@ async function captureWaveform() {
       waveform.value = result
       waveformError.value = ''
     } else {
+      waveform.value = undefined
       waveformError.value = copy.value.flicker.noWaveform
     }
   } catch (cause) {
     if (generation !== pollingGeneration || revision !== samplingViewRevision) return
+    waveform.value = undefined
     waveformError.value = String(cause)
   } finally {
     if (generation === pollingGeneration) waveformBusy.value = false

@@ -17,6 +17,7 @@ const cache = ref<QualityCacheData | null>(null)
 const loading = ref(false)
 const error = ref('')
 let requestSeq = 0
+let inFlight = false
 let pollTimer: ReturnType<typeof setInterval> | undefined
 let isActive = false
 
@@ -33,8 +34,9 @@ const swatchColor = computed(() => {
 })
 
 async function fetchQuality(silent = false) {
-  if (!isActive || !connected.value || loading.value) return
+  if (!isActive || !connected.value || inFlight) return
   const ticket = ++requestSeq
+  inFlight = true
   if (!silent) loading.value = true
   error.value = ''
   try {
@@ -45,6 +47,7 @@ async function fetchQuality(silent = false) {
   } catch (cause) {
     if (ticket === requestSeq && !silent) error.value = String(cause)
   } finally {
+    inFlight = false
     if (ticket === requestSeq && !silent) loading.value = false
   }
 }
@@ -123,11 +126,11 @@ onUnmounted(stopPolling)
         <article class="kpi-card">
           <div class="kpi-label">
             <span class="kpi-label-left"><Palette :size="14" />Ra (R1–R8)</span>
-            <span v-if="colorData?.ra != null" class="badge">
+            <span v-if="!cache && colorData?.ra != null" class="badge">
               {{ colorData.raDirect ? copy.metrics.raDirect : copy.metrics.raSpd }}
             </span>
           </div>
-          <div class="kpi-value">{{ formatNumber(cache?.ra ?? colorData?.ra, 1) }}</div>
+          <div class="kpi-value">{{ formatNumber(cache ? cache.ra : colorData?.ra, 1) }}</div>
           <div class="kpi-meta">
             <span>{{ copy.quality.meanRi }}: {{ formatNumber(cache?.meanRi, 1) }}</span>
           </div>

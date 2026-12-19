@@ -147,6 +147,8 @@ pub struct LiveSpectrum {
 #[serde(rename_all = "camelCase")]
 struct RelativeSpectrum {
     algorithm: &'static str,
+    model_id: Option<u32>,
+    calibration_id: Option<u32>,
     points: Vec<(u16, f64)>,
 }
 
@@ -366,39 +368,102 @@ pub async fn connect_tinyspec(
     Ok(info)
 }
 
+fn decode_live_spectrum_snapshot(bytes: &[u8]) -> Result<LiveSpectrum, String> {
+    let frame = tinyspec_driver::decode_spectrum_snapshot_raw(bytes)
+        .map_err(|error| error.to_string())?;
+    let word = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let coherent = word(96) == frame.timestamp_ms
+        && word(116) == frame.integration_us
+        && word(120) == frame.gain_milli;
+    let valid = coherent
+        && word(104) != 0
+        && ((frame.flags | word(100)) & tinyspec_driver::SPECTRUM_SATURATED) == 0;
+    let relative_spectrum = valid.then(|| RelativeSpectrum {
+        algorithm: "tinyspec-firmware-spd",
+        model_id: Some(word(112)),
+        calibration_id: Some(word(108)),
+        points: (0..401)
+            .map(|i| {
+                let offset = 160 + i * 2;
+                let value = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+                (380 + i as u16, f64::from(value) / 65535.0)
+            })
+            .collect(),
+    });
+    Ok(LiveSpectrum {
+        timestamp_ms: frame.timestamp_ms,
+        integration_us: frame.integration_us,
+        gain_milli: frame.gain_milli,
+        flags: frame.flags,
+        wavelength_nm: frame.spectrum.wavelength_nm,
+        counts: frame.spectrum.values,
+        relative_spectrum,
+    })
+}
+
 #[tauri::command]
 pub async fn read_live_spectrum(
     state: State<'_, MeasurementState>,
 ) -> Result<Option<LiveSpectrum>, String> {
-    state
-        .lock()
+    let mut state = state.lock().await;
+    let limit = Duration::from_secs(3);
+    if let Ok(bytes) = state
+        .live
+        .query_runtime(device_core::RuntimeQuery::Spectrum, None, limit)
         .await
+    {
+        return decode_live_spectrum_snapshot(&bytes).map(Some);
+    }
+    // Older firmware can still supply raw sensor counts.
+    state
         .live
         .poll(Duration::from_secs(2))
         .await
         .map(|frame| {
-            frame.map(|frame| {
-                let relative_spectrum = measurement_service::estimate_relative_spectrum(
-                    &frame,
-                    &tinyspec_driver::VISIBLE_BANDS,
-                    tinyspec_driver::SPECTRUM_SATURATED,
-                )
-                .map(|points| RelativeSpectrum {
-                    algorithm: "tinyspec-nominal-bandwidth-pchip-v1",
-                    points,
-                });
-                LiveSpectrum {
-                    timestamp_ms: frame.timestamp_ms,
-                    integration_us: frame.integration_us,
-                    gain_milli: frame.gain_milli,
-                    flags: frame.flags,
-                    wavelength_nm: frame.spectrum.wavelength_nm,
-                    counts: frame.spectrum.values,
-                    relative_spectrum,
-                }
+            frame.map(|frame| LiveSpectrum {
+                timestamp_ms: frame.timestamp_ms,
+                integration_us: frame.integration_us,
+                gain_milli: frame.gain_milli,
+                flags: frame.flags,
+                wavelength_nm: frame.spectrum.wavelength_nm,
+                counts: frame.spectrum.values,
+                relative_spectrum: None,
             })
         })
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod live_spectrum_tests {
+    use super::decode_live_spectrum_snapshot;
+
+    #[test]
+    fn reads_firmware_bins_and_rejects_incoherent_or_invalid_spectrum() {
+        let mut bytes = [0u8; 964];
+        for (offset, value) in [
+            (0, 1u32), (4, 123), (8, 50040), (12, 4000), (20, 18),
+            (96, 123), (104, 1), (108, 20261123), (112, 2026120109),
+            (116, 50040), (120, 4000),
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[160..162].copy_from_slice(&65535u16.to_le_bytes());
+        bytes[960..962].copy_from_slice(&32768u16.to_le_bytes());
+        let frame = decode_live_spectrum_snapshot(&bytes).unwrap();
+        let spd = frame.relative_spectrum.unwrap();
+        assert_eq!(frame.timestamp_ms, 123);
+        assert_eq!(frame.counts.len(), 12);
+        assert_eq!(spd.points.len(), 401);
+        assert_eq!(spd.points[0], (380, 1.0));
+        assert_eq!(spd.points[400], (780, 32768.0 / 65535.0));
+        assert_eq!(spd.model_id, Some(2026120109));
+        bytes[96] = 124;
+        assert!(decode_live_spectrum_snapshot(&bytes).unwrap().relative_spectrum.is_none());
+        bytes[96] = 123;
+        bytes[104] = 0;
+        assert!(decode_live_spectrum_snapshot(&bytes).unwrap().relative_spectrum.is_none());
+        assert!(decode_live_spectrum_snapshot(&bytes[..963]).is_err());
+    }
 }
 
 #[tauri::command]
@@ -573,9 +638,9 @@ pub async fn read_live_metric(
                         counts,
                         integration_us,
                         gain_milli,
-                        equivalent_counts: estimated.map(|(equivalent, _)| equivalent),
+                        equivalent_counts: estimated.and_then(|(equivalent, _)| equivalent),
                         daylight_uvi: estimated
-                            .and_then(|(_, tenths)| tenths.map(|value| f64::from(value) / 10.0)),
+                            .map(|(_, tenths)| f64::from(tenths) / 10.0),
                     }
                 }
                 MetricValue::Flicker {
@@ -897,8 +962,6 @@ pub async fn read_blue_light_screening(
     let spec_valid = read_u32(spec, 8) != 0;
     let spec_cal_id = read_u32(spec, 12);
     let spec_model_id = read_u32(spec, 16);
-    let spec_int_us = read_u32(spec, 20);
-    let spec_gain_milli = read_u32(spec, 24);
     let spec_status = read_u32(spec, 28);
     let mut values = [0u16; 401];
     for (idx, slot) in values.iter_mut().enumerate() {
@@ -907,8 +970,6 @@ pub async fn read_blue_light_screening(
     }
 
     let color_ts = read_u32(&color_bytes, 4);
-    let color_int_us = read_u32(&color_bytes, 8);
-    let color_gain_milli = read_u32(&color_bytes, 12);
     let color_flags = read_u32(&color_bytes, 16);
     let color_count = read_u32(&color_bytes, 20);
     let tcs_millilux = (color_count >= 13).then(|| read_u32(&color_bytes, 24 + 11 * 4));
@@ -919,18 +980,6 @@ pub async fn read_blue_light_screening(
     };
 
     let frame_delta_ms = spec_ts.abs_diff(color_ts);
-    let same_frame = frame_delta_ms == 0;
-    // If slow link RTT prevented exact millisecond equality even after retries, allow a
-    // steady-state adjacent frame pair that shares identical exposure and calibration ID.
-    let coherent_adjacent = !same_frame
-        && frame_delta_ms <= 1_500
-        && spec_valid
-        && spec_cal_id != 0
-        && color_cal_id == spec_cal_id
-        && spec_int_us == color_int_us
-        && spec_gain_milli == color_gain_milli
-        && ((spec_flags | color_flags) & tinyspec_driver::SPECTRUM_SATURATED) == 0;
-
     let screening = compute_blue_light_screening(&BlueLightInput {
         spectrum_values: &values,
         spectrum_valid: spec_valid,
@@ -939,7 +988,7 @@ pub async fn read_blue_light_screening(
         spectrum_model_id: spec_model_id,
         spectrum_calibration_id: spec_cal_id,
         spectrum_timestamp_ms: spec_ts,
-        color_timestamp_ms: if coherent_adjacent { spec_ts } else { color_ts },
+        color_timestamp_ms: color_ts,
         color_flags,
         color_calibration_id: color_cal_id,
         tcs_millilux,
@@ -975,7 +1024,7 @@ pub async fn read_blue_light_screening(
         e_b_w_per_m2: screening.e_b_w_per_m2,
         blue_share_percent: screening.blue_share_percent,
         timestamp_ms: spec_ts,
-        same_frame,
+        same_frame: frame_delta_ms == 0,
         frame_delta_ms,
         calibration_id: spec_cal_id,
         model_id: spec_model_id,

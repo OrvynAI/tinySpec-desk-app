@@ -435,6 +435,21 @@ fn invalid(message: &'static str) -> DeviceError {
     io::Error::new(io::ErrorKind::InvalidData, message).into()
 }
 
+/// Decode the raw reading prefix of the firmware 0x55 spectrum snapshot.
+pub fn decode_spectrum_snapshot_raw(bytes: &[u8]) -> Result<SpectrumFrame, DeviceError> {
+    if bytes.len() != 964 {
+        return Err(invalid("Invalid instrument spectrum snapshot length"));
+    }
+    let mut words = [0; 24];
+    for (word, raw) in words.iter_mut().zip(bytes[..96].chunks_exact(4)) {
+        *word = u32::from_le_bytes(raw.try_into().unwrap());
+    }
+    if words[0] != 1 {
+        return Err(invalid("Unexpected snapshot sensor kind"));
+    }
+    spectrum_from_frame(Ok(words))?.ok_or_else(|| invalid("Missing raw spectrum"))
+}
+
 fn spectrum_from_frame(frame: SensorFrame) -> Result<Option<SpectrumFrame>, DeviceError> {
     let words = match frame {
         Ok(words) if words[5] == 18 => words,

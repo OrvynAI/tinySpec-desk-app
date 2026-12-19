@@ -261,7 +261,7 @@ function update() {
       showSymbol: isRawSpectrum || props.points.length === 1,
       symbol: 'circle',
       symbolSize: 6,
-      smooth: isSpectrum ? 0.12 : false,
+      smooth: isSpectrum && !isFirmware ? 0.12 : false,
       lineStyle: { color: traceColor, width: isSpectrum ? 2.4 : 1.8 },
       itemStyle: { color: lineAccent },
       areaStyle: {

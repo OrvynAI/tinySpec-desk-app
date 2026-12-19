@@ -46,7 +46,7 @@ export interface LiveSpectrum {
   flags: number
   wavelengthNm: number[]
   counts: number[]
-  relativeSpectrum?: { algorithm: string; points: [number, number][] } | null
+  relativeSpectrum?: { algorithm: string; modelId?: number | null; calibrationId?: number | null; points: [number, number][] } | null
 }
 
 export type MetricKind = 'color' | 'illuminance' | 'ultraviolet' | 'flicker' | 'ambientLight'
@@ -644,6 +644,9 @@ export function decodeInstrumentSpectrum(data: DataView): InstrumentSpectrumData
   if (data.byteLength !== 964) throw new Error('Invalid instrument spectrum cache length')
   const word = (i: number) => data.getUint32(i * 4, true)
   const valid = Boolean(word(26))
+    && word(0) === 1 && word(5) === 18
+    && word(1) === word(24) && word(2) === word(29) && word(3) === word(30)
+    && ((word(4) | word(25)) & 1) === 0
   const points: [number, number][] = valid
     ? Array.from({ length: 401 }, (_, idx) => [380 + idx, data.getUint16(96 + 64 + idx * 2, true) / 65535])
     : []
