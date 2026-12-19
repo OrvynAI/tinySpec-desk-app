@@ -50,6 +50,52 @@ impl WifiLink {
 }
 
 #[derive(Deserialize)]
+struct SavedNetworksResponse {
+    networks: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PortalErrorMessage {
+    message: Option<String>,
+}
+
+fn form_encode_ssid(ssid: &[u8]) -> String {
+    let mut encoded = String::with_capacity(5 + ssid.len() * 3);
+    encoded.push_str("ssid=");
+    for &byte in ssid {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn parse_saved_networks(data: &[u8]) -> Result<Vec<Vec<u8>>, DeviceError> {
+    let parsed: SavedNetworksResponse = serde_json::from_slice(data)?;
+    if parsed.networks.len() > 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid saved Wi-Fi network count",
+        )
+        .into());
+    }
+    let mut items = Vec::with_capacity(parsed.networks.len());
+    for ssid in parsed.networks {
+        let bytes = ssid.into_bytes();
+        if bytes.is_empty() || bytes.len() > 32 || bytes.contains(&0) {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid saved Wi-Fi SSID").into(),
+            );
+        }
+        items.push(bytes);
+    }
+    Ok(items)
+}
+
+#[derive(Deserialize)]
 struct Snapshot {
     frames: Vec<Frame>,
 }
@@ -159,6 +205,93 @@ impl RuntimeTransport for WifiLink {
         })
     }
 
+    fn list_saved_wifi_http(&mut self, limit: Duration) -> DeviceTask<'_, Option<Vec<Vec<u8>>>> {
+        Box::pin(async move {
+            let response = self
+                .client
+                .get(format!("http://{}/api/wifi/saved", self.host))
+                .timeout(limit)
+                .send()
+                .await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let status = response.status();
+            let bytes = response.bytes().await?;
+            if !status.is_success() {
+                if let Ok(err) = serde_json::from_slice::<PortalErrorMessage>(&bytes) {
+                    if let Some(msg) = err.message {
+                        return Err(io::Error::other(msg).into());
+                    }
+                }
+                return Err(io::Error::other(format!("HTTP {}", status.as_u16())).into());
+            }
+            Ok(Some(parse_saved_networks(&bytes)?))
+        })
+    }
+
+    fn delete_saved_wifi_http<'a>(
+        &'a mut self,
+        ssid: &'a [u8],
+        limit: Duration,
+    ) -> DeviceTask<'a, Option<Vec<Vec<u8>>>> {
+        Box::pin(async move {
+            let body = form_encode_ssid(ssid);
+            let response = self
+                .client
+                .post(format!("http://{}/api/wifi/delete", self.host))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(body)
+                .timeout(limit)
+                .send()
+                .await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let status = response.status();
+            let bytes = response.bytes().await?;
+            if !status.is_success() {
+                if let Ok(err) = serde_json::from_slice::<PortalErrorMessage>(&bytes) {
+                    if let Some(msg) = err.message {
+                        return Err(io::Error::other(msg).into());
+                    }
+                }
+                return Err(io::Error::other(format!("HTTP {}", status.as_u16())).into());
+            }
+            Ok(Some(parse_saved_networks(&bytes)?))
+        })
+    }
+
+    fn flash_page_preference(
+        &mut self,
+        value: Option<bool>,
+        limit: Duration,
+    ) -> DeviceTask<'_, Option<bool>> {
+        Box::pin(async move {
+            #[derive(Deserialize)]
+            struct SettingsResponse {
+                flash_page: Option<u8>,
+            }
+            let url = format!("http://{}/api/settings", self.host);
+            let request = match value {
+                Some(enabled) => self
+                    .client
+                    .post(format!("{url}/flash-page"))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(if enabled { "enabled=1" } else { "enabled=0" }),
+                None => self.client.get(url),
+            };
+            let data = self.body(request, limit, 8192).await?;
+            let settings: SettingsResponse = serde_json::from_slice(&data)?;
+            match settings.flash_page {
+                Some(0) => Ok(Some(false)),
+                Some(1) => Ok(Some(true)),
+                None if value.is_none() => Ok(None),
+                _ => Err(io::Error::other("Invalid flash page preference response").into()),
+            }
+        })
+    }
+
     fn capabilities(&self) -> &[Capability] {
         &[
             Capability::Spectrum,
@@ -253,5 +386,17 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn encodes_saved_wifi_delete_form_and_parses_portal_list() {
+        assert_eq!(form_encode_ssid(b"My Wi-Fi+5G"), "ssid=My%20Wi-Fi%2B5G");
+        assert_eq!(
+            form_encode_ssid("测试网".as_bytes()),
+            "ssid=%E6%B5%8B%E8%AF%95%E7%BD%91"
+        );
+        let parsed = parse_saved_networks(br#"{"networks":["Home","Office 2.4G"]}"#).unwrap();
+        assert_eq!(parsed, vec![b"Home".to_vec(), b"Office 2.4G".to_vec()]);
+        assert!(parse_saved_networks(br#"{"networks":["a","b","c","d"]}"#).is_err());
     }
 }

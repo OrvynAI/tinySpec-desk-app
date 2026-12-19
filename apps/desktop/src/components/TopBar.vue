@@ -7,8 +7,6 @@ import {
   Monitor,
   MonitorSmartphone,
   Moon,
-  Pause,
-  Play,
   Plug,
   Sun,
   Wifi,
@@ -33,12 +31,9 @@ const {
   devices,
   instrument,
   power,
-  spectrum,
-  heldFrame,
   stale,
   drawerOpen,
   autoSyncPage,
-  toggleHold,
 } = useInstrument()
 
 function toggleAutoSync() {
@@ -95,20 +90,6 @@ const appearanceOptions: { value: Appearance; icon: typeof Monitor }[] = [
         <MonitorSmartphone :size="14" aria-hidden="true" />
         <span class="hide-xs">{{ copy.connection.autoSyncShort }}</span>
         <span class="sync-state-dot" :data-on="autoSyncPage" aria-hidden="true"></span>
-      </button>
-
-      <!-- Live hold/resume shortcut when connected -->
-      <button
-        v-if="connected"
-        type="button"
-        class="btn btn-sm"
-        :class="heldFrame ? 'btn-soft' : ''"
-        :disabled="!spectrum && !heldFrame"
-        :aria-pressed="Boolean(heldFrame)"
-        @click="toggleHold"
-      >
-        <component :is="heldFrame ? Play : Pause" :size="14" aria-hidden="true" />
-        <span class="hide-xs">{{ heldFrame ? copy.spectrum.resume : copy.spectrum.hold }}</span>
       </button>
 
       <!-- Power telemetry chip -->

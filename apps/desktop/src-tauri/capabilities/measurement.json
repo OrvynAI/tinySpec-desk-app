@@ -5,6 +5,7 @@
   "permissions": [
     "allow-scan-tinyspec",
     "allow-check-sdk-releases",
+    "allow-open-sdk-releases",
     "allow-list-usb-update-targets",
     "allow-install-sdk-runtime-usb",
     "allow-install-sdk-app-usb",
@@ -18,6 +19,9 @@
     "allow-read-live-spectrum",
     "allow-read-live-metric",
     "allow-read-flicker-waveform",
+    "allow-read-blue-light-screening",
+    "allow-read-glass-measurement",
+    "allow-read-ir-detection",
     "allow-disconnect-tinyspec",
     "core:window:allow-set-theme",
     "core:event:allow-listen",

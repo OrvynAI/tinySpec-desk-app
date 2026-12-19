@@ -4,12 +4,16 @@ import {
   AudioLines,
   CircleDot,
   DownloadCloud,
+  Eye,
+  Layers,
   Palette,
+  Radio,
   SlidersHorizontal,
   Sprout,
   SunMedium,
   Terminal,
   Waves,
+  Zap,
 } from '@lucide/vue'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument, type ViewId } from '../composables/useInstrument'
@@ -27,7 +31,11 @@ const sections: {
       { id: 'spectrum', icon: Activity },
       { id: 'quality', icon: Palette },
       { id: 'cie', icon: CircleDot },
+      { id: 'glass', icon: Layers },
+      { id: 'blueLight', icon: Eye },
       { id: 'flicker', icon: AudioLines },
+      { id: 'flash', icon: Zap },
+      { id: 'ir', icon: Radio },
       { id: 'uv', icon: Waves },
       { id: 'plant', icon: Sprout },
     ],

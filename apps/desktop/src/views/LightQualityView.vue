@@ -7,7 +7,7 @@ import { useAppearance } from '../composables/useAppearance'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
 import { xyToCssColor } from '../services/chromaticityLocus'
-import { decodeQualityCache, queryDeviceRaw, SAMPLING_MASK, type QualityCacheData } from '../services/desktop'
+import { decodeQualityCache, queryDeviceRaw, type QualityCacheData } from '../services/desktop'
 
 const { theme } = useAppearance()
 const { copy, formatNumber, formatFixed } = useI18n()
@@ -33,13 +33,13 @@ const swatchColor = computed(() => {
 })
 
 async function fetchQuality(silent = false) {
-  if (!connected.value || loading.value) return
+  if (!isActive || !connected.value || loading.value) return
   const ticket = ++requestSeq
   if (!silent) loading.value = true
   error.value = ''
   try {
-    await ensureBackgroundSampling(SAMPLING_MASK.SPECTRUM)
-    if (ticket !== requestSeq || !connected.value) return
+    await ensureBackgroundSampling('quality')
+    if (ticket !== requestSeq || !connected.value || !isActive) return
     const decoded = decodeQualityCache(await queryDeviceRaw('quality', null))
     if (ticket === requestSeq) cache.value = decoded
   } catch (cause) {
@@ -84,6 +84,8 @@ onActivated(() => {
 
 onDeactivated(() => {
   isActive = false
+  requestSeq += 1
+  loading.value = false
   stopPolling()
 })
 

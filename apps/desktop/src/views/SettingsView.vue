@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   BatteryCharging,
+  Clock,
   Download,
   HardDrive,
   Plus,
@@ -12,43 +13,77 @@ import {
   Trash2,
   Wifi,
 } from '@lucide/vue'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyDeviceState from '../components/EmptyDeviceState.vue'
+import RtcSettings from '../components/RtcSettings.vue'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
+import { useSpectrumDisplay } from '../composables/useSpectrumDisplay'
 import { useToast } from '../composables/useToast'
 import {
   decodeWifiProfiles,
+  decodeWifiStatus,
+  decodeWifiScanResult,
   decodeWords,
   downloadTextFile,
   requestManagement,
+  readDisplayPreference,
+  writeDisplayPreference,
   type ManagementAction,
   type WifiProfile,
+  type WifiScanNetwork,
+  type WifiProfilesResult,
+  type WifiStationStatus,
 } from '../services/desktop'
 
 const { copy, formatNumber } = useI18n()
 const toast = useToast()
 const { connected } = useInstrument()
+const { showNir } = useSpectrumDisplay()
 
-type SettingsTab = 'display' | 'recorder' | 'wifi'
+type SettingsTab = 'display' | 'recorder' | 'wifi' | 'rtc'
 const activeTab = ref<SettingsTab>('display')
 
 const busy = ref(false)
 const supported = ref(0)
 const settings = ref<number[] | null>(null)
 const recorder = ref<number[] | null>(null)
-const wifiProfiles = ref<WifiProfile[] | null>(null)
+const wifiResult = ref<WifiProfilesResult | null>(null)
+const wifiStatus = ref<WifiStationStatus | null>(null)
 const wifiError = ref('')
+const wifiScanResults = ref<WifiScanNetwork[] | null>(null)
+const wifiScanning = ref(false)
+const wifiScanTotal = ref(0)
+const runtimeFlags = ref(0)
 const error = ref('')
+
+const wifiProfiles = computed<WifiProfile[]>(() =>
+  wifiResult.value?.mode === 'multi' ? wifiResult.value.profiles : [],
+)
+const hasSavedWifi = computed(() =>
+  wifiResult.value?.mode === 'multi'
+    ? wifiResult.value.profiles.length > 0
+    : Boolean(wifiResult.value?.saved),
+)
+const wifiListFull = computed(() => {
+  if (wifiResult.value?.mode !== 'multi' || wifiProfiles.value.length < 3) return false
+  const candidate = wifiSsid.value
+  if (!candidate) return true
+  return !wifiProfiles.value.some(profile => profile.name === candidate)
+})
 
 // Editable local drafts for numeric / composite fields
 const manualBacklight = ref(500)
 const idleTimeout = ref(60)
-const startupPage = ref(0)
+const startupPage = computed(() => fieldValue(5) ?? 8)
 const holdWindow = ref(400)
 const pageOrder = ref<number[]>([])
 const hiddenMask = ref(0)
+const irPreference = ref<number | null>(null)
+const spectrumPeak = ref<number | null>(null)
+const flashPage = ref<boolean | null>(null)
+const bluePageHidden = ref<boolean | null>(null)
 
 // Recorder drafts
 const interval = ref(30)
@@ -70,6 +105,20 @@ const UNSUPPORTED_WORD = 0xffffffff
 const hasSettings = computed(() => Boolean(settings.value && (supported.value & 1)))
 const hasRecorder = computed(() => Boolean(recorder.value && (supported.value & 2)))
 const pageCount = computed(() => (settings.value?.[0] === 3 ? 8 : 10))
+const maskPageIds = [0, 4, 5, 7, 8, 9]
+const visibilityPageIds = computed(() => [...Array.from({ length: pageCount.value }, (_, id) => id).filter(id => id !== 6), ...(pageCount.value === 10 ? [10, 11, 12] : [])])
+const startupOptions = computed(() => {
+  const ids = [0, 1, 2, 3, 4, 5, 7].filter(id => id === startupPage.value || (id === 3 || visibilityState(id) === false))
+  if (startupPage.value === 6) ids.push(6)
+  return [8, ...ids]
+})
+const orderValid = computed(() => pageOrder.value.length === pageCount.value + Number(irPreference.value !== null))
+const uvUnavailable = computed(() => (runtimeFlags.value & 48) === 32)
+const orderRows = computed(() =>
+  pageOrder.value
+    .map((id, index) => ({ id, index }))
+    .filter(({ id }) => id !== 6 && !(id === 4 && uvUnavailable.value) && visibilityState(id) !== true),
+)
 
 function fieldValue(field: number): number | null {
   const val = settings.value?.[field + 1]
@@ -84,10 +133,10 @@ function isFieldSupported(field: number): boolean {
 function syncDrafts(words: number[]) {
   if (words[4] !== UNSUPPORTED_WORD) manualBacklight.value = words[4]
   if (words[5] !== UNSUPPORTED_WORD) idleTimeout.value = words[5]
-  if (words[6] !== UNSUPPORTED_WORD) startupPage.value = words[6]
   if (words[8] !== UNSUPPORTED_WORD) holdWindow.value = words[8]
   if (words[13] !== UNSUPPORTED_WORD) hiddenMask.value = words[13]
   pageOrder.value = words.slice(15).filter(id => id !== UNSUPPORTED_WORD)
+  if (irPreference.value !== null) pageOrder.value.splice(irPreference.value >> 1, 0, 12)
 }
 
 async function runOp(operation: (active: () => boolean) => Promise<void>, isWifi = false) {
@@ -111,6 +160,23 @@ async function runOp(operation: (active: () => boolean) => Promise<void>, isWifi
   }
 }
 
+async function loadDisplayPreferences(active: () => boolean) {
+  for (const kind of [0, 1, 2] as const) {
+    let value: number | null = null
+    try { value = await readDisplayPreference(kind) } catch { /* Optional on older firmware. */ }
+    if (!active()) return
+    if (kind === 0) spectrumPeak.value = value
+    else if (kind === 1) irPreference.value = value
+    else bluePageHidden.value = value === null ? null : Boolean(value)
+  }
+  let flash: boolean | null = null
+  try {
+    const reply = await requestManagement({ action: 'flashPagePreference' })
+    if (reply.byteLength === 1) flash = Boolean(reply.getUint8(0))
+  } catch { /* Older firmware and links may not expose this preference. */ }
+  if (active()) flashPage.value = flash
+}
+
 async function loadSettingsData(active: () => boolean) {
   const words = decodeWords(await requestManagement({ action: 'settings' }), 25)
   if (!active()) return
@@ -127,15 +193,23 @@ async function loadRecorderData(active: () => boolean) {
 }
 
 async function loadWifiData(active: () => boolean) {
+  wifiError.value = ''
   try {
     const view = await requestManagement({ action: 'wifiProfiles' })
     if (!active()) return
-    wifiProfiles.value = decodeWifiProfiles(view)
+    wifiResult.value = decodeWifiProfiles(view)
   } catch (cause) {
     if (active()) {
-      wifiProfiles.value = null
+      wifiResult.value = null
       wifiError.value = String(cause)
     }
+  }
+  try {
+    const statusView = await requestManagement({ action: 'wifiStatus' })
+    if (!active()) return
+    wifiStatus.value = decodeWifiStatus(statusView)
+  } catch {
+    if (active()) wifiStatus.value = null
   }
 }
 
@@ -143,12 +217,17 @@ function loadAll() {
   void runOp(async (active) => {
     const caps = decodeWords(await requestManagement({ action: 'capabilities' }), 3)
     if (!active()) return
+    runtimeFlags.value = caps[0]
     supported.value =
       ([3, 7].includes(caps[1]) ? caps[0] & 1 : 0) |
       (caps[2] === 1 ? caps[0] & 2 : 0)
-    if (supported.value & 1) await loadSettingsData(active)
-    if (supported.value & 2) await loadRecorderData(active)
-    await loadWifiData(active)
+    try {
+      await loadDisplayPreferences(active)
+      if (active() && (supported.value & 1)) await loadSettingsData(active)
+      if (active() && (supported.value & 2)) await loadRecorderData(active)
+    } finally {
+      if (active()) await loadWifiData(active)
+    }
   })
 }
 
@@ -175,28 +254,146 @@ function setEnumField(field: number, val: number) {
   saveSettingsAction({ action: 'setField', field, value: val })
 }
 
+function saveIdleTimeout() {
+  if (idleTimeout.value > 0 && idleTimeout.value < 30) {
+    error.value = copy.value.settings.fields.idleTimeout.desc
+    return
+  }
+  setEnumField(4, idleTimeout.value)
+}
+
+function changeStartupPage(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const next = Number(select.value)
+  select.value = String(startupPage.value)
+  if (startupOptions.value.includes(next)) setEnumField(5, next)
+}
+
 function toggleHiddenBit(pageId: number) {
   const next = hiddenMask.value ^ (1 << pageId)
-  hiddenMask.value = next
   saveSettingsAction({ action: 'setField', field: 12, value: next })
 }
 
-function movePage(index: number, delta: -1 | 1) {
-  const target = index + delta
-  if (target < 0 || target >= pageOrder.value.length) return
+function visibilityState(id: number): boolean | null {
+  if (id === 4 && uvUnavailable.value) return null
+  if (id === 10) return bluePageHidden.value
+  if (id === 11 && flashPage.value !== null) return !flashPage.value
+  if (id === 1 || id === 2) {
+    const value = fieldValue(id === 1 ? 10 : 11)
+    return value === null ? null : !value
+  }
+  if (maskPageIds.includes(id) && isFieldSupported(12)) return Boolean(hiddenMask.value & (1 << id))
+  if (id === 12 && irPreference.value !== null) return Boolean(irPreference.value & 1)
+  return null
+}
+
+function togglePageVisibility(id: number) {
+  if (visibilityState(id) === null) return
+  if (id === 1 || id === 2) toggleBoolField(id === 1 ? 10 : 11)
+  else if (id === 10 && bluePageHidden.value !== null) {
+    const next = bluePageHidden.value ? 0 : 1
+    void runOp(async active => {
+      await writeDisplayPreference(2, next)
+      const saved = await readDisplayPreference(2)
+      if (!active()) return
+      bluePageHidden.value = Boolean(saved)
+      if (saved !== next) throw new Error(copy.value.settings.readbackMismatch)
+      toast.success(copy.value.settings.savedVerified)
+    })
+  } else if (id === 11 && flashPage.value !== null) {
+    void runOp(async active => {
+      const next = !flashPage.value
+      await requestManagement({ action: 'flashPagePreference', value: next })
+      await loadDisplayPreferences(active)
+      if (!active()) return
+      if (flashPage.value !== next) throw new Error(copy.value.settings.readbackMismatch)
+      toast.success(copy.value.settings.savedVerified)
+    })
+  } else if (id === 12 && irPreference.value !== null) {
+    const next = irPreference.value ^ 1
+    void runOp(async (active) => {
+      await writeDisplayPreference(1, next)
+      const saved = await readDisplayPreference(1)
+      if (!active()) return
+      irPreference.value = saved
+      if (saved !== next) throw new Error(copy.value.settings.readbackMismatch)
+      toast.success(copy.value.settings.savedVerified)
+    })
+  } else toggleHiddenBit(id)
+}
+
+function toggleSpectrumPeak() {
+  if (spectrumPeak.value === null) return
+  void runOp(async active => {
+    const next = spectrumPeak.value ? 0 : 1
+    await writeDisplayPreference(0, next)
+    const saved = await readDisplayPreference(0)
+    if (!active()) return
+    spectrumPeak.value = saved
+    if (saved !== next) throw new Error(copy.value.settings.readbackMismatch)
+    toast.success(copy.value.settings.savedVerified)
+  })
+}
+
+function movePage(row: number, delta: -1 | 1) {
+  const from = orderRows.value[row]?.index
+  const to = orderRows.value[row + delta]?.index
+  if (from === undefined || to === undefined) return
   const next = [...pageOrder.value]
-  ;[next[index], next[target]] = [next[target], next[index]]
+  ;[next[from], next[to]] = [next[to], next[from]]
   pageOrder.value = next
 }
 
 function savePageOrder() {
-  if (pageOrder.value.length !== pageCount.value) return
-  saveSettingsAction({ action: 'setPageOrder', order: pageOrder.value })
+  if (!orderValid.value) return
+  const desired = [...pageOrder.value]
+  const order = desired.filter(id => id !== 12)
+  void runOp(async active => {
+    try {
+      await requestManagement({ action: 'setPageOrder', order })
+      if (!active()) return
+      if (irPreference.value !== null) {
+        const next = desired.indexOf(12) * 2 + (irPreference.value & 1)
+        if (next !== irPreference.value) await writeDisplayPreference(1, next)
+      }
+    } finally {
+      if (active()) {
+        await loadDisplayPreferences(active)
+        await loadSettingsData(active)
+      }
+    }
+    if (!active()) return
+    if (desired.some((id, index) => pageOrder.value[index] !== id)) throw new Error(copy.value.settings.readbackMismatch)
+    toast.success(copy.value.settings.savedVerified)
+  })
 }
 
 function confirmResetDefaults() {
   confirmResetOpen.value = false
-  saveSettingsAction({ action: 'resetSettings' })
+  void runOp(async active => {
+    const hadPeak = spectrumPeak.value !== null
+    const hadIr = irPreference.value !== null
+    const hadBlue = bluePageHidden.value !== null
+    const hadFlash = flashPage.value !== null
+    const saved = decodeWords(await requestManagement({ action: 'resetSettings' }), 25)
+    try {
+      if (active() && hadPeak) await writeDisplayPreference(0, 0)
+      if (active() && hadIr) await writeDisplayPreference(1, 10)
+      if (active() && hadBlue) await writeDisplayPreference(2, 0)
+      if (active() && hadFlash) await requestManagement({ action: 'flashPagePreference', value: false })
+    } finally {
+      if (active()) {
+        await loadDisplayPreferences(active)
+        await loadSettingsData(active)
+      }
+    }
+    if (!active()) return
+    if (saved.some((word, index) => settings.value?.[index] !== word) ||
+        (hadPeak && spectrumPeak.value !== 0) || (hadIr && irPreference.value !== 10) ||
+        (hadBlue && bluePageHidden.value !== false) ||
+        (hadFlash && flashPage.value !== false)) throw new Error(copy.value.settings.readbackMismatch)
+    toast.success(copy.value.settings.savedVerified)
+  })
 }
 
 // Recorder operations
@@ -298,17 +495,62 @@ function confirmStartRecording() {
 }
 
 // Wi-Fi operations
+function scanWifi() {
+  void runOp(async active => {
+    wifiScanResults.value = null
+    wifiScanning.value = true
+    try {
+      await requestManagement({ action: 'wifiScan' })
+      if (!active()) return
+      const deadline = Date.now() + 12000
+      let first: ReturnType<typeof decodeWifiScanResult> | undefined
+      while (active() && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 350))
+        if (!active()) return
+        try {
+          first = decodeWifiScanResult(await requestManagement({ action: 'wifiScan', index: 0 }))
+          break
+        } catch (cause) {
+          if (String(cause) !== 'Runtime query rejected (7)') throw cause
+        }
+      }
+      if (!active()) return
+      if (!first) throw new Error(copy.value.settings.wifiScanTimeout)
+      const networks = new Map<string, WifiScanNetwork>()
+      for (let index = 0; index < first.stored; index++) {
+        if (!active()) return
+        const result = index === 0 ? first : decodeWifiScanResult(await requestManagement({ action: 'wifiScan', index }))
+        if (result.stored !== first.stored || result.total !== first.total) throw new Error(copy.value.settings.wifiScanChanged)
+        const network = result.network
+        const previous = networks.get(network.ssid)
+        if (network.ssid && (!previous || network.rssiDbm > previous.rssiDbm)) networks.set(network.ssid, network)
+      }
+      if (active()) {
+        wifiScanTotal.value = first.total
+        wifiScanResults.value = [...networks.values()].sort((a, b) => b.rssiDbm - a.rssiDbm)
+      }
+    } finally {
+      if (active()) wifiScanning.value = false
+    }
+  }, true)
+}
+
+function selectWifiNetwork(network: WifiScanNetwork) {
+  wifiSsid.value = network.ssid
+  wifiPassword.value = ''
+}
+
 function refreshWifi() {
   void runOp(loadWifiData, true)
 }
 
 function saveWifi() {
-  if (!wifiSsid.value.trim()) return
+  if (!wifiSsid.value) return
   void runOp(async (active) => {
     try {
       await requestManagement({
         action: 'saveWifiProfile',
-        ssid: wifiSsid.value.trim(),
+        ssid: wifiSsid.value,
         password: wifiPassword.value,
       })
       await loadWifiData(active)
@@ -326,6 +568,14 @@ function removeWifi(profile: WifiProfile) {
   void runOp(async (active) => {
     await requestManagement({ action: 'removeWifiProfile', ssid: profile.bytes })
     await loadWifiData(active)
+  }, true)
+}
+
+function forgetSavedWifi() {
+  void runOp(async (active) => {
+    await requestManagement({ action: 'forgetWifi' })
+    await loadWifiData(active)
+    if (active()) toast.success(copy.value.settings.wifiForgottenToast)
   }, true)
 }
 
@@ -347,8 +597,16 @@ watch(connected, (isConn) => {
   if (!isConn) {
     supported.value = 0
     settings.value = null
+    irPreference.value = null
+    spectrumPeak.value = null
+    flashPage.value = null
+    bluePageHidden.value = null
+    runtimeFlags.value = 0
+    wifiScanResults.value = null
+    wifiScanning.value = false
     recorder.value = null
-    wifiProfiles.value = null
+    wifiResult.value = null
+    wifiStatus.value = null
     wifiPassword.value = ''
     wifiSsid.value = ''
     wifiError.value = ''
@@ -359,8 +617,8 @@ watch(connected, (isConn) => {
   }
 })
 
-onMounted(() => {
-  if (connected.value && !settings.value && !recorder.value) {
+onActivated(() => {
+  if (connected.value) {
     loadAll()
   }
 })
@@ -380,6 +638,26 @@ onMounted(() => {
         </button>
       </div>
     </div>
+
+    <section class="panel">
+      <header class="panel-header">
+        <h2>{{ copy.settings.localDisplayGroup }}</h2>
+      </header>
+      <div class="setting-row">
+        <div class="setting-info">
+          <strong id="nir-setting-label">{{ copy.settings.fields.nearInfrared.title }}</strong>
+          <span>{{ copy.settings.fields.nearInfrared.desc }}</span>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          class="switch"
+          aria-labelledby="nir-setting-label"
+          :aria-checked="showNir"
+          @click="showNir = !showNir"
+        ><span class="switch-thumb"></span></button>
+      </div>
+    </section>
 
     <EmptyDeviceState v-if="!connected" />
 
@@ -412,6 +690,15 @@ onMounted(() => {
           >
             <Wifi :size="13" aria-hidden="true" />
             {{ copy.settings.tabs.wifi }}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'rtc'"
+            @click="activeTab = 'rtc'"
+          >
+            <Clock :size="13" aria-hidden="true" />
+            {{ copy.rtc.tab }}
           </button>
         </div>
       </div>
@@ -493,18 +780,26 @@ onMounted(() => {
                   </div>
                   <div class="inline-action">
                     <select
-                      v-model.number="startupPage"
+                      :value="startupPage"
                       class="select"
                       :disabled="busy"
-                      @change="setEnumField(5, startupPage)"
+                      @change="changeStartupPage"
                     >
                       <option
-                        v-for="idx in pageCount"
-                        :key="idx - 1"
-                        :value="idx - 1"
-                      >{{ idx - 1 }}. {{ copy.instrumentPages[idx - 1] ?? `Page ${idx - 1}` }}</option>
+                        v-for="id in startupOptions"
+                        :key="id"
+                        :value="id"
+                      >{{ id === 8 ? copy.settings.resumeLastPage : copy.instrumentPages[id] }}</option>
                     </select>
                   </div>
+                </div>
+
+                <div v-if="spectrumPeak !== null" class="setting-row">
+                  <div class="setting-info">
+                    <strong>{{ copy.settings.fields.spectrumPeak.title }}</strong>
+                    <span>{{ copy.settings.fields.spectrumPeak.desc }}</span>
+                  </div>
+                  <button type="button" role="switch" class="switch" :disabled="busy" :aria-checked="Boolean(spectrumPeak)" @click="toggleSpectrumPeak"><span class="switch-thumb"></span></button>
                 </div>
 
                 <!-- Boolean switches -->
@@ -535,36 +830,6 @@ onMounted(() => {
                     :disabled="busy"
                     :aria-checked="Boolean(fieldValue(1))"
                     @click="toggleBoolField(1)"
-                  ><span class="switch-thumb"></span></button>
-                </div>
-
-                <div v-if="isFieldSupported(10)" class="setting-row">
-                  <div class="setting-info">
-                    <strong>{{ copy.settings.fields.showChromaticity.title }}</strong>
-                    <span>{{ copy.settings.fields.showChromaticity.desc }}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    class="switch"
-                    :disabled="busy"
-                    :aria-checked="Boolean(fieldValue(10))"
-                    @click="toggleBoolField(10)"
-                  ><span class="switch-thumb"></span></button>
-                </div>
-
-                <div v-if="isFieldSupported(11)" class="setting-row">
-                  <div class="setting-info">
-                    <strong>{{ copy.settings.fields.showDiagnostics.title }}</strong>
-                    <span>{{ copy.settings.fields.showDiagnostics.desc }}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    class="switch"
-                    :disabled="busy"
-                    :aria-checked="Boolean(fieldValue(11))"
-                    @click="toggleBoolField(11)"
                   ><span class="switch-thumb"></span></button>
                 </div>
               </div>
@@ -613,7 +878,7 @@ onMounted(() => {
                     <input
                       v-model.number="manualBacklight"
                       type="number"
-                      min="0"
+                      min="10"
                       max="1000"
                       class="input num-input mono"
                       :disabled="busy"
@@ -625,7 +890,7 @@ onMounted(() => {
                 <form
                   v-if="isFieldSupported(4)"
                   class="setting-row"
-                  @submit.prevent="saveSettingsAction({ action: 'setField', field: 4, value: idleTimeout })"
+                  @submit.prevent="saveIdleTimeout"
                 >
                   <div class="setting-info">
                     <strong>{{ copy.settings.fields.idleTimeout.title }}</strong>
@@ -636,6 +901,7 @@ onMounted(() => {
                       v-model.number="idleTimeout"
                       type="number"
                       min="0"
+                      max="3600"
                       class="input num-input mono"
                       :disabled="busy"
                     />
@@ -656,7 +922,8 @@ onMounted(() => {
                     <input
                       v-model.number="holdWindow"
                       type="number"
-                      min="0"
+                      min="500"
+                      max="10000"
                       class="input num-input mono"
                       :disabled="busy"
                     />
@@ -707,7 +974,7 @@ onMounted(() => {
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                :disabled="busy || pageOrder.length !== pageCount"
+                :disabled="busy || !orderValid"
                 @click="savePageOrder"
               >
                 {{ copy.settings.saveOrder }}
@@ -715,23 +982,24 @@ onMounted(() => {
             </header>
             <div class="panel-body split-equal">
               <!-- Hidden Pages Bitmask Visual Chips -->
-              <div v-if="isFieldSupported(12)" class="sub-block">
+              <div class="sub-block">
                 <div class="setting-info">
                   <strong>{{ copy.settings.fields.hiddenPages.title }}</strong>
                   <span>{{ copy.settings.fields.hiddenPages.desc }}</span>
                 </div>
                 <div class="chip-grid">
                   <button
-                    v-for="idx in pageCount"
-                    :key="idx - 1"
+                    v-for="id in visibilityPageIds"
+                    :key="id"
                     type="button"
                     class="page-chip"
-                    :data-hidden="Boolean(hiddenMask & (1 << (idx - 1)))"
-                    :disabled="busy"
-                    @click="toggleHiddenBit(idx - 1)"
+                    :data-hidden="visibilityState(id) === true"
+                    :disabled="busy || visibilityState(id) === null"
+                    :aria-pressed="visibilityState(id) ?? undefined"
+                    @click="togglePageVisibility(id)"
                   >
-                    <span>{{ idx - 1 }}. {{ copy.instrumentPages[idx - 1] ?? `Page ${idx - 1}` }}</span>
-                    <small>{{ (hiddenMask & (1 << (idx - 1))) ? copy.settings.hidden : copy.settings.visible }}</small>
+                    <span>{{ id }}. {{ copy.instrumentPages[id] }}</span>
+                    <small>{{ visibilityState(id) === null ? copy.settings.pageManagedByFirmware : visibilityState(id) ? copy.settings.hidden : copy.settings.visible }}</small>
                   </button>
                 </div>
               </div>
@@ -743,7 +1011,7 @@ onMounted(() => {
                   <span>{{ copy.settings.fields.pageOrder.desc }}</span>
                 </div>
                 <ol class="order-list">
-                  <li v-for="(pageId, idx) in pageOrder" :key="pageId" class="order-item">
+                  <li v-for="({ id: pageId }, idx) in orderRows" :key="pageId" class="order-item">
                     <span class="order-pos mono">{{ idx + 1 }}</span>
                     <span class="order-name">
                       {{ copy.instrumentPages[pageId] ?? `Page ${pageId}` }}
@@ -760,7 +1028,7 @@ onMounted(() => {
                       <button
                         type="button"
                         class="btn btn-xs btn-ghost"
-                        :disabled="busy || idx === pageOrder.length - 1"
+                        :disabled="busy || idx === orderRows.length - 1"
                         :aria-label="copy.settings.moveDown"
                         @click="movePage(idx, 1)"
                       ><ArrowDown :size="13" /></button>
@@ -821,7 +1089,7 @@ onMounted(() => {
               <form class="form-inline" @submit.prevent="saveRecorderConfig">
                 <label class="field">
                   <span class="field-label">{{ copy.settings.recorderInterval }}</span>
-                  <input v-model.number="interval" type="number" min="1" required class="input mono" :disabled="busy" />
+                  <input v-model.number="interval" type="number" :min="settings?.[0] === 3 ? 1 : 5" max="86400" required class="input mono" :disabled="busy" />
                 </label>
                 <label class="field">
                   <span class="field-label">{{ copy.settings.recorderFlush }}</span>
@@ -844,15 +1112,20 @@ onMounted(() => {
           <section class="panel">
             <header class="panel-header">
               <div class="panel-title-group">
-                <h2 class="panel-title">{{ copy.settings.wifiSavedTitle }}</h2>
-                <p class="panel-subtitle">{{ copy.settings.wifiSavedSub }}</p>
+                <h2 class="panel-title">
+                  {{ copy.settings.wifiSavedTitle }}
+                  <span v-if="wifiResult?.mode === 'multi'" class="badge mono">{{ wifiProfiles.length }} / 3</span>
+                </h2>
+                <p class="panel-subtitle">
+                  {{ wifiResult?.mode === 'single' ? copy.settings.wifiSingleSub : copy.settings.wifiSavedSub }}
+                </p>
               </div>
               <div class="panel-actions">
                 <button type="button" class="btn btn-xs" :disabled="busy" @click="refreshWifi">
                   <RefreshCw :size="12" :class="{ spin: busy }" aria-hidden="true" />
                 </button>
                 <button
-                  v-if="wifiProfiles?.length"
+                  v-if="hasSavedWifi"
                   type="button"
                   class="btn btn-sm btn-soft"
                   :disabled="busy"
@@ -860,33 +1133,102 @@ onMounted(() => {
                 >
                   {{ copy.settings.wifiConnectSaved }}
                 </button>
+                <button
+                  v-if="wifiResult?.mode === 'multi' && wifiProfiles.length"
+                  type="button"
+                  class="btn btn-xs btn-danger"
+                  :disabled="busy"
+                  @click="forgetSavedWifi"
+                >
+                  <Trash2 :size="12" aria-hidden="true" />
+                  {{ copy.settings.wifiForgetAll }}
+                </button>
               </div>
             </header>
-            <div class="panel-body">
-              <div v-if="wifiProfiles?.length" class="wifi-list">
-                <div v-for="(profile, idx) in wifiProfiles" :key="profile.bytes.join(',')" class="wifi-card">
-                  <span class="order-pos mono">{{ idx + 1 }}</span>
-                  <strong class="wifi-ssid">{{ profile.name }}</strong>
+            <div class="panel-body view-stack">
+              <template v-if="wifiResult?.mode === 'multi'">
+                <div v-if="wifiProfiles.length" class="wifi-list">
+                  <div v-for="(profile, idx) in wifiProfiles" :key="profile.bytes.join(',')" class="wifi-card">
+                    <span class="order-pos mono">{{ idx + 1 }}</span>
+                    <strong class="wifi-ssid">{{ profile.name }}</strong>
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-danger"
+                      :disabled="busy"
+                      @click="removeWifi(profile)"
+                    >
+                      <Trash2 :size="12" aria-hidden="true" />
+                      {{ copy.settings.wifiRemove }}
+                    </button>
+                  </div>
+                </div>
+                <p v-else class="panel-subtitle">{{ copy.settings.wifiEmpty }}</p>
+              </template>
+
+              <template v-else-if="wifiResult?.mode === 'single'">
+                <div class="wifi-card">
+                  <span
+                    class="badge"
+                    :class="wifiResult.saved ? 'badge-success' : ''"
+                  >{{ wifiResult.saved ? copy.settings.wifiSingleSaved : copy.settings.wifiSingleUnsaved }}</span>
+                  <strong class="wifi-ssid">
+                    {{ wifiStatus?.connected && wifiStatus.ssid ? wifiStatus.ssid : copy.settings.wifiCredentialHidden }}
+                  </strong>
                   <button
+                    v-if="wifiResult.saved"
                     type="button"
                     class="btn btn-xs btn-danger"
                     :disabled="busy"
-                    @click="removeWifi(profile)"
+                    @click="forgetSavedWifi"
                   >
                     <Trash2 :size="12" aria-hidden="true" />
-                    {{ copy.settings.wifiRemove }}
+                    {{ copy.settings.wifiForget }}
                   </button>
                 </div>
-              </div>
-              <p v-else class="panel-subtitle">{{ copy.settings.wifiEmpty }}</p>
+              </template>
+
+              <p v-else-if="!busy && !wifiError" class="panel-subtitle">{{ copy.settings.wifiEmpty }}</p>
+
+              <dl v-if="wifiStatus" class="kv-list wifi-status-kv">
+                <div class="kv-row">
+                  <dt>{{ copy.settings.wifiStaState }}</dt>
+                  <dd>
+                    {{ wifiStatus.hasIp ? copy.settings.wifiHasIp : wifiStatus.connected ? copy.settings.wifiAssociated : copy.settings.wifiDisconnected }}
+                  </dd>
+                </div>
+                <div v-if="wifiStatus.ssid" class="kv-row">
+                  <dt>{{ copy.settings.wifiCurrentSsid }}</dt>
+                  <dd>{{ wifiStatus.ssid }}</dd>
+                </div>
+                <div v-if="wifiStatus.hasIp" class="kv-row">
+                  <dt>{{ copy.settings.wifiIpAddress }}</dt>
+                  <dd class="mono">{{ wifiStatus.ip }}</dd>
+                </div>
+                <div v-if="wifiStatus.connected" class="kv-row">
+                  <dt>{{ copy.settings.wifiRssi }}</dt>
+                  <dd class="mono">{{ wifiStatus.rssiDbm }} dBm · CH {{ wifiStatus.channel }}</dd>
+                </div>
+              </dl>
             </div>
           </section>
 
           <section class="panel">
             <header class="panel-header">
               <h2 class="panel-title">{{ copy.settings.wifiAddTitle }}</h2>
+              <button type="button" class="btn btn-sm" :disabled="busy || !(runtimeFlags & 8)" @click="scanWifi">
+                <RefreshCw :size="14" :class="{ spin: wifiScanning }" />
+                {{ wifiScanning ? copy.settings.wifiScanning : copy.settings.wifiScan }}
+              </button>
             </header>
             <form class="panel-body view-stack" @submit.prevent="saveWifi">
+              <p v-if="!(runtimeFlags & 8)" class="muted">{{ copy.settings.wifiScanUnsupported }}</p>
+              <div v-if="wifiScanResults !== null" class="view-stack">
+                <p class="muted">{{ wifiScanResults.length ? `${copy.settings.wifiScanFound} ${wifiScanResults.length} / ${wifiScanTotal}` : copy.settings.wifiScanEmpty }}</p>
+                <button v-for="network in wifiScanResults" :key="network.ssid" type="button" class="btn wifi-scan-result" :disabled="busy" :aria-pressed="wifiSsid === network.ssid" @click="selectWifiNetwork(network)">
+                  <span>{{ network.ssid }}</span>
+                  <small>{{ network.rssiDbm }} dBm · CH {{ network.channel }} · {{ network.auth === 0 ? copy.settings.wifiOpen : copy.settings.wifiSecured }}</small>
+                </button>
+              </div>
               <label class="field">
                 <span class="field-label">{{ copy.settings.wifiSsid }}</span>
                 <input
@@ -909,8 +1251,11 @@ onMounted(() => {
                   :disabled="busy"
                 />
               </label>
+              <div v-if="wifiListFull" class="banner banner-warning">
+                {{ copy.settings.wifiLimitHint }}
+              </div>
               <div>
-                <button type="submit" class="btn btn-primary" :disabled="busy || !wifiSsid.trim()">
+                <button type="submit" class="btn btn-primary" :disabled="busy || !wifiSsid || wifiListFull">
                   <Plus :size="14" aria-hidden="true" />
                   {{ copy.settings.wifiSave }}
                 </button>
@@ -919,6 +1264,11 @@ onMounted(() => {
           </section>
         </div>
       </template>
+      <RtcSettings
+        v-else-if="activeTab === 'rtc'"
+        :has-saved-wifi="wifiResult === null ? null : hasSavedWifi"
+        :wifi-status="wifiStatus"
+      />
     </template>
 
     <ConfirmDialog
@@ -944,6 +1294,10 @@ onMounted(() => {
 .settings-tabs {
   display: flex;
   align-items: center;
+}
+
+.settings-tabs .segmented {
+  flex-wrap: wrap;
 }
 
 .setting-list {
@@ -1025,6 +1379,13 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
+}
+
+.wifi-scan-result {
+  justify-content: space-between;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .page-chip {

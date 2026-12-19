@@ -335,6 +335,13 @@ impl DeviceSession for RuntimeSession {
         limit: Duration,
     ) -> DeviceTask<'_, Vec<u8>> {
         Box::pin(async move {
+            if matches!(query, RuntimeQuery::Infrared) && !supports(&self.bitmap, query as u8) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "High-speed IR query unavailable",
+                )
+                .into());
+            }
             let argument: Vec<_> = argument.into_iter().collect();
             self.command(query as u8, &argument, limit).await
         })

@@ -1,12 +1,13 @@
 {
   "name": "@xanjee/desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
+    "test:sampling": "node tests/page-sampling.test.cjs",
     "tauri": "tauri"
   },
   "dependencies": {

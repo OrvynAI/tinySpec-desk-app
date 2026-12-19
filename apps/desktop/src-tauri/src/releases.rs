@@ -224,11 +224,50 @@ fn sha256_matches(bytes: &[u8], expected_hex: &str) -> bool {
 }
 
 async fn metadata_bytes(client: &Client, url: &str) -> Result<Vec<u8>, &'static str> {
-    let mut response = client.get(url).send().await.map_err(|_error| {
-        #[cfg(test)]
-        eprintln!("SDK metadata request failed: {_error:?}");
-        "network"
-    })?;
+    for delay in [250, 750] {
+        match metadata_bytes_once(client, url).await {
+            Err(MetadataRequestError::Transient) => {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            result => return result.map_err(MetadataRequestError::code),
+        }
+    }
+    metadata_bytes_once(client, url)
+        .await
+        .map_err(MetadataRequestError::code)
+}
+
+enum MetadataRequestError {
+    Transient,
+    Permanent(&'static str),
+}
+
+impl MetadataRequestError {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Transient => "network",
+            Self::Permanent(code) => code,
+        }
+    }
+}
+
+async fn metadata_bytes_once(client: &Client, url: &str) -> Result<Vec<u8>, MetadataRequestError> {
+    use MetadataRequestError::{Permanent, Transient};
+
+    let mut response = client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|error| {
+            #[cfg(test)]
+            eprintln!("SDK metadata request failed: {error:?}");
+            if error.is_timeout() || error.is_connect() || error.is_request() {
+                Transient
+            } else {
+                Permanent("network")
+            }
+        })?;
     if !response.status().is_success() {
         #[cfg(test)]
         eprintln!(
@@ -237,22 +276,23 @@ async fn metadata_bytes(client: &Client, url: &str) -> Result<Vec<u8>, &'static 
             response.url().host_str().unwrap_or("unknown")
         );
         return Err(match response.status().as_u16() {
-            404 => "missing",
-            429 => "rateLimited",
+            404 => Permanent("missing"),
+            408 | 500 | 502 | 503 | 504 => Transient,
+            429 => Permanent("rateLimited"),
             403 if response
                 .headers()
                 .get("x-ratelimit-remaining")
                 .is_some_and(|value| value == "0") =>
             {
-                "rateLimited"
+                Permanent("rateLimited")
             }
-            _ => "network",
+            _ => Permanent("network"),
         });
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "network")? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| Transient)? {
         if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
-            return Err("metadata");
+            return Err(Permanent("metadata"));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -444,6 +484,28 @@ pub async fn check_sdk_releases() -> Result<[RepositoryStatus; 2], String> {
         status(&client, &REPOSITORIES[1])
     );
     Ok([github, gitee])
+}
+
+#[tauri::command]
+pub fn open_sdk_releases(source: &str) -> Result<(), String> {
+    let url = REPOSITORIES
+        .iter()
+        .find(|repository| repository.name == source)
+        .and_then(|repository| repository.tags.strip_suffix("/tag"))
+        .ok_or_else(|| "Unknown SDK release source".to_string())?;
+
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn parse_hex(value: &str) -> Option<u32> {

@@ -24,9 +24,16 @@ export interface DevicePower {
 }
 
 export type ManagementAction =
-  | { action: 'capabilities' | 'settings' | 'resetSettings' | 'recorderStatus' | 'power' | 'start' | 'wifiProfiles' | 'connectSavedWifi' }
+  | { action: 'capabilities' | 'settings' | 'resetSettings' | 'recorderStatus' | 'power' | 'start' | 'wifiProfiles' | 'wifiStatus' | 'forgetWifi' | 'connectSavedWifi' }
+  | { action: 'rtcStatus'; deviceId: string }
+  | { action: 'rtcSync'; deviceId: string; serial: string; automatic: boolean }
+  | { action: 'rtcConfigure'; deviceId: string; serial: string; sources: number; interval: number }
   | { action: 'saveWifiProfile'; ssid: string; password: string }
   | { action: 'removeWifiProfile'; ssid: number[] }
+  | { action: 'flashControl'; op: number; config?: number[] }
+  | { action: 'wifiScan'; index?: number }
+  | { action: 'flashPagePreference'; value?: boolean }
+  | { action: 'displayPreference'; kind: number; value?: number }
   | { action: 'setField'; field: number; value: number }
   | { action: 'setPageOrder'; order: number[] }
   | { action: 'configure'; interval: number; flush: number }
@@ -242,6 +249,196 @@ export interface WifiProfile {
   bytes: number[]
 }
 
+export type WifiProfilesResult =
+  | { mode: 'multi'; profiles: WifiProfile[] }
+  | { mode: 'single'; saved: boolean }
+
+export interface WifiStationStatus {
+  mode: number
+  connected: boolean
+  hasIp: boolean
+  scanning: boolean
+  channel: number
+  auth: number
+  clients: number
+  rssiDbm: number
+  reason: number
+  ssid: string
+  ip: string
+  netmask: string
+  gateway: string
+}
+
+export interface BlueLightReading {
+  state: 'ok' | 'low' | 'saturated' | 'coverage' | 'invalid' | 'range'
+  band: number | null
+  sliderPosition: number | null
+  hPercent: number | null
+  lux: number | null
+  eThrLux: number | null
+  kBvWPerLm: number | null
+  eBWPerM2: number | null
+  blueSharePercent: number | null
+  timestampMs: number
+  sameFrame: boolean
+  frameDeltaMs: number
+  calibrationId: number
+  modelId: number
+  points: [number, number][]
+}
+
+export interface IrDetectionSnapshot {
+  highSpeed: boolean
+  timestampMs: number
+  integrationUs: number
+  gainMilli: number
+  flags: number
+  nirCounts: number
+  visCounts: number
+  ready: boolean
+  detected: boolean
+  clipped: boolean
+  deviceIrExclusive: boolean
+  stale: boolean
+  strength: number
+  background: number
+  peak: number
+  history: number[]
+}
+
+export interface GlassSampleMeta {
+  lux: number
+  timestampMs: number
+  modelId: number
+  calibrationId: number
+  nirCounts: number
+  uvCounts: number | null
+  uvValid: boolean
+}
+
+export interface GlassMetrics {
+  vltPercent: number
+  irr855Percent: number | null
+  uvrPercent: number | null
+  blrPercent: number | null
+  deltaUv: number
+  scaleRatio: number
+}
+
+export interface GlassMeasurementSnapshot {
+  stage: 'reference' | 'live'
+  sampleState: 'ok' | 'waiting' | 'saturated' | 'mismatch' | 'invalid' | 'modelChanged'
+  uvAvailable: boolean
+  reference: GlassSampleMeta | null
+  live: GlassSampleMeta | null
+  metrics: GlassMetrics | null
+  referencePoints: [number, number][]
+  livePoints: [number, number][]
+}
+
+export const FLASH_OP = {
+  READ: 0,
+  START: 1,
+  STOP: 2,
+  RESET: 3,
+  CONFIGURE: 4,
+} as const
+
+export const FLASH_FLAG = {
+  RUNNING: 1,
+  BASELINE_READY: 2,
+  CONVERGED: 4,
+  RESULT_VALID: 8,
+  ESTIMATED: 16,
+  FAULT: 32,
+  OUTCOME_MASK: 15 << 6,
+  OUTCOME_ACCEPTED: 1 << 6,
+  OUTCOME_SATURATED: 2 << 6,
+  OUTCOME_WEAK: 3 << 6,
+  OUTCOME_LONG: 4 << 6,
+  OUTCOME_GAP: 5 << 6,
+  OUTCOME_ENERGY: 6 << 6,
+  OUTCOME_COLOR: 7 << 6,
+  OUTCOME_STOPPED: 8 << 6,
+  SAT_CHIP: 1 << 10,
+  SAT_THRESHOLD: 1 << 11,
+  SAT_ANALOG: 1 << 12,
+  SAT_DIGITAL: 1 << 13,
+  SHORT_STEP: 1 << 14,
+  RECOVERING: 1 << 15,
+} as const
+
+export interface FlashReading {
+  flags: number
+  detected: number
+  valid: number
+  invalid: number
+  selected: number
+  gainMilli: number
+  deviationPpm: number | null
+  timestampMs: number
+  cctK: number | null
+  x: number | null
+  y: number | null
+  duv: number | null
+  error: number
+  exposureLuxSec: number | null
+  milliluxSeconds: number
+  revision: number
+}
+
+export interface FlashConfig {
+  baselineFrames: number
+  settleFrames: number
+  baselineAlphaPpm: number
+  triggerCounts: number
+  triggerRelativePpm: number
+  noiseMultiplier: number
+  releaseRatioPpm: number
+  quietFrames: number
+  maxEventFrames: number
+  minEnergyCounts: number
+  clusterPpm: number
+  convergencePpm: number
+  minSamples: number
+  saturationCounts: number
+  gainLowCounts: number
+  gainHighCounts: number
+  initialGain: number
+  minGain: number
+  maxGain: number
+  maxGapMs: number
+  shapeTolerancePpm: number
+  clusterSupport: number
+  windowSamples: number
+}
+
+export const DEFAULT_FLASH_CONFIG: FlashConfig = {
+  baselineFrames: 16,
+  settleFrames: 3,
+  baselineAlphaPpm: 31250,
+  triggerCounts: 24,
+  triggerRelativePpm: 150000,
+  noiseMultiplier: 6,
+  releaseRatioPpm: 200000,
+  quietFrames: 2,
+  maxEventFrames: 32,
+  minEnergyCounts: 40,
+  clusterPpm: 80000,
+  convergencePpm: 20000,
+  minSamples: 3,
+  saturationCounts: 3500,
+  gainLowCounts: 300,
+  gainHighCounts: 2800,
+  initialGain: 1,
+  minGain: 0,
+  maxGain: 12,
+  maxGapMs: 40,
+  shapeTolerancePpm: 100000,
+  clusterSupport: 2,
+  windowSamples: 16,
+}
+
 export const isDesktopRuntime = () => isTauri()
 
 export async function scanTinySpec(): Promise<{ devices: DeviceCandidate[]; errors: string[] }> {
@@ -265,7 +462,14 @@ export const requestSamplingWindow = (mask: number, duration100ms: number) =>
 export const readLiveSpectrum = () => invoke<LiveSpectrum | null>('read_live_spectrum')
 export const readLiveMetric = (kind: MetricKind) => invoke<LiveMetric>('read_live_metric', { kind })
 export const readFlickerWaveform = () => invoke<LiveWaveform | null>('read_flicker_waveform')
+export const readBlueLightScreening = () => invoke<BlueLightReading>('read_blue_light_screening')
+export const readGlassMeasurement = (action?: 'capture' | 'reset') =>
+  invoke<GlassMeasurementSnapshot>('read_glass_measurement', { action: action ?? null })
+export const readIrDetection = (resetMode?: 'all' | 'peak') =>
+  invoke<IrDetectionSnapshot>('read_ir_detection', { resetMode: resetMode ?? null })
 export const checkSdkReleases = () => invoke<RepositoryStatus[]>('check_sdk_releases')
+
+export const openSdkReleases = (source: string) => invoke<void>('open_sdk_releases', { source })
 export const listUsbUpdateTargets = () => invoke<UsbUpdateTarget[]>('list_usb_update_targets')
 export const installSdkRuntimeUsb = (payload: {
   source: string
@@ -302,6 +506,42 @@ export async function onFirmwareUpdateProgress(
 export async function requestManagement(action: ManagementAction): Promise<DataView> {
   const bytes = await invoke<number[]>('manage_tinyspec', { action })
   return new DataView(Uint8Array.from(bytes).buffer)
+}
+
+export const RTC_SOURCE = {
+  USB: 1,
+  BLE: 2,
+  WIFI: 4,
+  NTP: 8,
+  BOOT_NTP: 16,
+  APP_BOOT_SCREEN: 32,
+} as const
+
+export interface RtcStatus {
+  valid: boolean
+  sources: number
+  interval: number
+  utcMs: number
+  lastSyncMs: number
+  offsetMs: number | null
+  driftPpm: number
+  estimatedErrorMs: number | null
+  samples: number
+  source: number
+}
+
+export function decodeRtcStatus(data: DataView): RtcStatus | null {
+  if (data.byteLength === 0) return null
+  if (data.byteLength !== 56 || data.getUint32(0, true) !== 1) throw new Error('Invalid RTC status')
+  const word = (offset: number) => data.getUint32(offset, true)
+  const time = (offset: number) => Number(data.getBigInt64(offset, true))
+  return {
+    valid: word(4) === 1, sources: word(8), interval: word(12),
+    utcMs: time(16), lastSyncMs: time(24),
+    offsetMs: data.getBigInt64(32, true) === -(1n << 63n) ? null : time(32),
+    driftPpm: data.getInt32(40, true), estimatedErrorMs: word(44) === 0xffffffff ? null : word(44),
+    samples: word(48), source: word(52),
+  }
 }
 
 export async function readDevicePower(): Promise<DevicePower> {
@@ -437,8 +677,11 @@ export function decodeSamplingStatus(data: DataView): SamplingStatusData {
   }
 }
 
-export function decodeWifiProfiles(data: DataView): WifiProfile[] {
+export function decodeWifiProfiles(data: DataView): WifiProfilesResult {
   const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  if (bytes.length === 2 && bytes[0] === 0xfe) {
+    return { mode: 'single', saved: Boolean(bytes[1]) }
+  }
   if (!bytes.length || bytes[0] > 3) throw new Error('Invalid Wi-Fi profile response')
   const profiles: WifiProfile[] = []
   let offset = 1
@@ -455,7 +698,136 @@ export function decodeWifiProfiles(data: DataView): WifiProfile[] {
     offset += length
   }
   if (offset !== bytes.length) throw new Error('Invalid Wi-Fi profile response')
-  return profiles
+  return { mode: 'multi', profiles }
+}
+
+export interface WifiScanNetwork {
+  ssid: string
+  rssiDbm: number
+  channel: number
+  auth: number
+}
+
+export function decodeWifiScanResult(data: DataView) {
+  const status = decodeWifiStatus(data)
+  const total = data.getUint32(16, true)
+  const stored = data.getUint32(20, true)
+  if (stored > 16 || stored > total) throw new Error('Invalid Wi-Fi scan result count')
+  const length = data.getUint32(32, true)
+  const bytes = new Uint8Array(data.buffer, data.byteOffset + 56, length)
+  let ssid = ''
+  try {
+    ssid = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    // Cannot safely prefill non-UTF-8 SSIDs into the text provisioning form.
+  }
+  return { total, stored, network: { ssid, rssiDbm: status.rssiDbm, channel: status.channel, auth: status.auth } }
+}
+
+export function decodeWifiStatus(data: DataView): WifiStationStatus {
+  if (data.byteLength !== 112) throw new Error('Invalid Wi-Fi status length')
+  const u32 = (i: number) => data.getUint32(i * 4, true)
+  const i32 = (i: number) => data.getInt32(i * 4, true)
+  const ssidLen = u32(8)
+  if (ssidLen > 32) throw new Error('Invalid Wi-Fi SSID length')
+  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  const ssid = new TextDecoder().decode(bytes.subarray(56, 56 + ssidLen))
+  const ipv4 = (offset: number) =>
+    `${bytes[offset]}.${bytes[offset + 1]}.${bytes[offset + 2]}.${bytes[offset + 3]}`
+  return {
+    mode: u32(0),
+    connected: Boolean(u32(1)),
+    hasIp: Boolean(u32(2)),
+    scanning: Boolean(u32(3)),
+    channel: u32(6),
+    auth: u32(7),
+    clients: u32(9),
+    rssiDbm: i32(10),
+    reason: i32(13),
+    ssid,
+    ip: ipv4(100),
+    netmask: ipv4(104),
+    gateway: ipv4(108),
+  }
+}
+
+export function encodeFlashConfig(cfg: FlashConfig): number[] {
+  const words = [
+    cfg.baselineFrames,
+    cfg.settleFrames,
+    cfg.baselineAlphaPpm,
+    cfg.triggerCounts,
+    cfg.triggerRelativePpm,
+    cfg.noiseMultiplier,
+    cfg.releaseRatioPpm,
+    cfg.quietFrames,
+    cfg.maxEventFrames,
+    cfg.minEnergyCounts,
+    cfg.clusterPpm,
+    cfg.convergencePpm,
+    cfg.minSamples,
+    cfg.saturationCounts,
+    cfg.gainLowCounts,
+    cfg.gainHighCounts,
+    cfg.initialGain,
+    cfg.minGain,
+    cfg.maxGain,
+    cfg.maxGapMs,
+    cfg.shapeTolerancePpm,
+    cfg.clusterSupport,
+    cfg.windowSamples,
+  ]
+  const buf = new ArrayBuffer(words.length * 4)
+  const view = new DataView(buf)
+  words.forEach((value, idx) => view.setUint32(idx * 4, Math.max(0, Math.round(value)) >>> 0, true))
+  return Array.from(new Uint8Array(buf))
+}
+
+export function decodeFlashReading(data: DataView): FlashReading {
+  if (data.byteLength !== 60) throw new Error('Invalid flash reading length')
+  const u32 = (i: number) => data.getUint32(i * 4, true)
+  const i32 = (i: number) => data.getInt32(i * 4, true)
+  const flags = u32(0)
+  const validResult = Boolean(flags & FLASH_FLAG.RESULT_VALID)
+  const devRaw = u32(6)
+  const milliluxSeconds = u32(13)
+  return {
+    flags,
+    detected: u32(1),
+    valid: u32(2),
+    invalid: u32(3),
+    selected: u32(4),
+    gainMilli: u32(5),
+    deviationPpm: devRaw === 0xffffffff ? null : devRaw,
+    timestampMs: u32(7),
+    cctK: validResult && u32(8) > 0 && u32(8) !== 0xffffffff ? u32(8) : null,
+    x: validResult ? u32(9) / 1e6 : null,
+    y: validResult ? u32(10) / 1e6 : null,
+    duv: validResult ? i32(11) / 1e6 : null,
+    error: i32(12),
+    exposureLuxSec: validResult ? milliluxSeconds / 1000 : null,
+    milliluxSeconds,
+    revision: u32(14),
+  }
+}
+
+export async function flashControl(op: number, config?: FlashConfig): Promise<FlashReading> {
+  const view = await requestManagement({
+    action: 'flashControl',
+    op,
+    config: config ? encodeFlashConfig(config) : undefined,
+  })
+  return decodeFlashReading(view)
+}
+
+export async function readDisplayPreference(kind: 0 | 1 | 2): Promise<number> {
+  const view = await requestManagement({ action: 'displayPreference', kind })
+  return view.getUint8(0)
+}
+
+export async function writeDisplayPreference(kind: 0 | 1 | 2, value: number): Promise<number> {
+  const view = await requestManagement({ action: 'displayPreference', kind, value })
+  return view.getUint8(0)
 }
 
 export function downloadTextFile(filename: string, content: string, mimeType: string) {

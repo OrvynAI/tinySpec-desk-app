@@ -4,6 +4,9 @@ import {
   disconnectTinySpec,
   isDesktopRuntime,
   readDevicePower,
+  decodeRtcStatus,
+  type RtcStatus,
+  type ManagementAction,
   readFlickerWaveform,
   readLiveMetric,
   readLiveSpectrum,
@@ -31,7 +34,11 @@ export type ViewId =
   | 'spectrum'
   | 'quality'
   | 'cie'
+  | 'glass'
+  | 'blueLight'
   | 'flicker'
+  | 'flash'
+  | 'ir'
   | 'uv'
   | 'plant'
   | 'settings'
@@ -50,6 +57,11 @@ export const VIEW_TO_DEVICE_PAGE: Partial<Record<ViewId, number>> = {
   flicker: 5,
   quality: 7,
   plant: 8,
+  glass: 9,
+  blueLight: 10,
+  flash: 11,
+  // IR uses a dynamically selected page once its sampling source is known.
+  ir: 0,
 }
 
 const storedAutoSync = typeof localStorage !== 'undefined' ? localStorage.getItem(AUTO_SYNC_KEY) : null
@@ -59,15 +71,35 @@ watch(autoSyncPage, (val) => {
 })
 
 const backgroundWindowSupported = ref<boolean | null>(null)
+const flashSessionActive = ref(false)
 let lastWindowMask = 0
 let nextWindowRenewAt = 0
 
-function desiredSamplingMask(view: ViewId): number {
-  const base = SAMPLING_MASK.SPECTRUM | SAMPLING_MASK.UV | SAMPLING_MASK.ALS
-  if (view === 'flicker') return base | SAMPLING_MASK.FLICKER
-  if (view === 'plant') return base | SAMPLING_MASK.PLANT
-  return base
+// The spectrum overview displays the additional live metric cards. Other pages
+// only request the sensor modes used by their own measurements.
+const PAGE_SAMPLING: Record<ViewId, { mask: number; spectrum?: boolean; metrics?: MetricKind[] }> = {
+  spectrum: { mask: SAMPLING_MASK.SPECTRUM | SAMPLING_MASK.UV | SAMPLING_MASK.ALS | SAMPLING_MASK.FLICKER, spectrum: true, metrics: ALL_METRICS },
+  quality: { mask: SAMPLING_MASK.SPECTRUM, metrics: ['color'] },
+  cie: { mask: SAMPLING_MASK.SPECTRUM, metrics: ['color'] },
+  glass: { mask: SAMPLING_MASK.SPECTRUM | SAMPLING_MASK.UV },
+  blueLight: { mask: SAMPLING_MASK.SPECTRUM },
+  flicker: { mask: SAMPLING_MASK.FLICKER, metrics: ['flicker'] },
+  flash: { mask: 0 },
+  // IR renews its own device-side lease through the waveform query.
+  ir: { mask: 0 },
+  uv: { mask: SAMPLING_MASK.UV, metrics: ['ultraviolet'] },
+  plant: { mask: SAMPLING_MASK.PLANT },
+  settings: { mask: 0 },
+  updates: { mask: 0 },
+  diagnostics: { mask: SAMPLING_MASK.SPECTRUM, metrics: ['color'] },
 }
+
+// Runtime 0x63 expiry is per sensor bit, so renew short leases. A page
+// change stops extending the previous page's demand even on older firmware.
+const WINDOW_DURATION_100MS = 20
+const WINDOW_RENEW_MS = 750
+let pendingWindow: Promise<boolean> | undefined
+let samplingViewRevision = 0
 
 const activeView = ref<ViewId>('spectrum')
 const drawerOpen = ref(false)
@@ -85,6 +117,7 @@ const pageBusy = ref(false)
 const syncingPage = ref(false)
 const lastSyncedPage = ref<number | null>(null)
 const remotePageSupported = ref<boolean | null>(null)
+const irHighSpeedSupported = ref<boolean | null>(null)
 let pendingSyncPromise: Promise<boolean> | null = null
 let pendingSyncTarget: number | null = null
 
@@ -92,6 +125,48 @@ const power = ref<DevicePower | undefined>()
 const powerState = ref<'loading' | 'unsupported' | 'error' | 'ready'>('loading')
 let powerSupported: boolean | undefined
 let nextPowerRead = 0
+const rtc = ref<RtcStatus | null | undefined>()
+const rtcError = ref('')
+const rtcBusy = ref(false)
+let nextRtcRead = 0
+let rtcOperation = 0
+
+async function operateRtc(action: ManagementAction) {
+  if (!connected.value || rtcBusy.value) return
+  const generation = pollingGeneration
+  const operation = ++rtcOperation
+  rtcBusy.value = true
+  rtcError.value = ''
+  try {
+    const status = decodeRtcStatus(await requestManagement(action))
+    if (generation === pollingGeneration) rtc.value = status
+  } catch (cause) {
+    if (generation === pollingGeneration) rtcError.value = String(cause)
+  } finally {
+    if (operation === rtcOperation) rtcBusy.value = false
+  }
+}
+
+function syncRtc() {
+  return operateRtc({ action: 'rtcSync', deviceId: lastConnectedId.value, serial: instrument.value?.serialNumber ?? '', automatic: false })
+}
+
+function configureRtc(sources: number, interval: number) {
+  return operateRtc({ action: 'rtcConfigure', deviceId: lastConnectedId.value, serial: instrument.value?.serialNumber ?? '', sources, interval })
+}
+
+async function pollRtc() {
+  if (!isDesktopRuntime() || rtc.value === null || rtcBusy.value || flashSessionActive.value || performance.now() < nextRtcRead) return
+  nextRtcRead = performance.now() + 10000
+  if (rtc.value === undefined) {
+    await operateRtc({ action: 'rtcStatus', deviceId: lastConnectedId.value })
+    if (rtc.value) nextRtcRead = 0
+  } else {
+    await operateRtc({ action: 'rtcSync', deviceId: lastConnectedId.value, serial: instrument.value?.serialNumber ?? '', automatic: true })
+  }
+}
+let nextWifiActivity = 0
+const WIFI_ACTIVITY_INTERVAL_MS = 5000
 
 const spectrum = ref<LiveSpectrum | undefined>()
 const heldFrame = ref<LiveSpectrum | undefined>()
@@ -102,6 +177,8 @@ const metricTimes: Partial<Record<MetricKind, { timestamp: number; at: number }>
 const waveform = ref<LiveWaveform | undefined>()
 const waveformBusy = ref(false)
 const waveformError = ref('')
+const WAVEFORM_REFRESH_MS = 1000
+let nextWaveformRead = 0
 
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let scanTimer: ReturnType<typeof setInterval> | undefined
@@ -197,6 +274,12 @@ function stopPolling() {
   powerState.value = 'loading'
   powerSupported = undefined
   nextPowerRead = 0
+  nextRtcRead = 0
+  rtcOperation++
+  rtcBusy.value = false
+  rtc.value = undefined
+  rtcError.value = ''
+  nextWifiActivity = 0
   spectrum.value = undefined
   heldFrame.value = undefined
   stale.value = false
@@ -206,33 +289,18 @@ function stopPolling() {
   waveform.value = undefined
   waveformBusy.value = false
   waveformError.value = ''
+  nextWaveformRead = 0
   lastSyncedPage.value = null
   remotePageSupported.value = null
+  irHighSpeedSupported.value = null
   syncingPage.value = false
   pendingSyncPromise = null
   pendingSyncTarget = null
   backgroundWindowSupported.value = null
+  flashSessionActive.value = false
   lastWindowMask = 0
   nextWindowRenewAt = 0
-}
-
-function nextMetricKind(): MetricKind {
-  // Prioritize the metric directly relevant to the active view every alternate cycle.
-  const priorityMap: Partial<Record<ViewId, MetricKind>> = {
-    cie: 'color',
-    quality: 'color',
-    diagnostics: 'color',
-    uv: 'ultraviolet',
-    flicker: 'flicker',
-  }
-  const priority = priorityMap[activeView.value]
-  if (priority && metricCursor % 2 === 0) {
-    metricCursor = (metricCursor + 1) % (ALL_METRICS.length * 2)
-    return priority
-  }
-  const kind = ALL_METRICS[Math.floor(metricCursor / 2) % ALL_METRICS.length]
-  metricCursor = (metricCursor + 1) % (ALL_METRICS.length * 2)
-  return kind
+  pendingWindow = undefined
 }
 
 async function pollPower(generation: number) {
@@ -263,11 +331,10 @@ async function pollPower(generation: number) {
   }
 }
 
-async function pollMetric(generation: number) {
-  const kind = nextMetricKind()
+async function pollMetric(generation: number, kind: MetricKind, revision: number) {
   try {
     const metric = await readLiveMetric(kind)
-    if (generation !== pollingGeneration) return
+    if (generation !== pollingGeneration || revision !== samplingViewRevision) return
     const now = performance.now()
     const previous = metricTimes[kind]
     if (metric.state === 'sample') {
@@ -283,7 +350,7 @@ async function pollMetric(generation: number) {
       metrics.value = { ...metrics.value, [kind]: metric }
     }
   } catch (cause) {
-    if (generation !== pollingGeneration) return
+    if (generation !== pollingGeneration || revision !== samplingViewRevision) return
     const copyMap = { ...metrics.value }
     delete copyMap[kind]
     metrics.value = copyMap
@@ -291,63 +358,104 @@ async function pollMetric(generation: number) {
   }
 }
 
-async function renewBackgroundWindow(generation: number, forceMask?: number) {
-  if (backgroundWindowSupported.value === false) return false
-  const mask = forceMask ?? desiredSamplingMask(activeView.value)
-  const now = performance.now()
-  if (forceMask === undefined && mask === lastWindowMask && now < nextWindowRenewAt) {
-    return false
+async function renewBackgroundWindow(generation: number, view: ViewId): Promise<boolean> {
+  if (generation !== pollingGeneration || view !== activeView.value ||
+      backgroundWindowSupported.value === false || flashSessionActive.value) return false
+  const mask = PAGE_SAMPLING[view].mask
+  if (!mask) return false
+  // Page-specific readers share the same lease with the main polling loop.
+  // Wait for an existing request before deciding whether another is needed.
+  if (pendingWindow) {
+    await pendingWindow
+    return renewBackgroundWindow(generation, view)
   }
-  try {
-    await requestSamplingWindow(mask, 50)
-    if (generation !== pollingGeneration) return false
-    backgroundWindowSupported.value = true
-    const changed = mask !== lastWindowMask
-    lastWindowMask = mask
-    nextWindowRenewAt = performance.now() + 2200
-    return changed
-  } catch (cause) {
-    if (generation !== pollingGeneration) return false
-    const msg = String(cause)
-    if (msg.includes('unavailable') || msg.includes('Unsupported') || msg.includes('rejected (5)')) {
-      backgroundWindowSupported.value = false
-    } else {
-      // Transient status 7 (e.g., active flash session); back off briefly.
-      nextWindowRenewAt = performance.now() + 1000
+  if (mask === lastWindowMask && performance.now() < nextWindowRenewAt) return false
+  const revision = samplingViewRevision
+  const request = (async () => {
+    try {
+      await requestSamplingWindow(mask, WINDOW_DURATION_100MS)
+      if (generation !== pollingGeneration || revision !== samplingViewRevision) return false
+      backgroundWindowSupported.value = true
+      const changed = mask !== lastWindowMask
+      lastWindowMask = mask
+      nextWindowRenewAt = performance.now() + WINDOW_RENEW_MS
+      return changed
+    } catch (cause) {
+      if (generation !== pollingGeneration || revision !== samplingViewRevision) return false
+      const msg = String(cause)
+      if (msg.includes('unavailable') || msg.includes('Unsupported') || msg.includes('rejected (5)')) {
+        backgroundWindowSupported.value = false
+      } else {
+        nextWindowRenewAt = performance.now() + 1000
+      }
+      return false
     }
-    return false
+  })()
+  pendingWindow = request
+  try {
+    return await request
+  } finally {
+    if (pendingWindow === request) pendingWindow = undefined
   }
 }
 
-async function ensureBackgroundSampling(extraMask = 0): Promise<boolean> {
-  if (!connected.value) return false
-  const mask = desiredSamplingMask(activeView.value) | extraMask
-  return renewBackgroundWindow(pollingGeneration, mask)
+async function ensureBackgroundSampling(view: ViewId): Promise<boolean> {
+  if (!connected.value || view !== activeView.value) return false
+  return renewBackgroundWindow(pollingGeneration, view)
 }
 
 async function pollLoop(generation: number) {
+  const view = activeView.value
+  const revision = samplingViewRevision
+  const plan = PAGE_SAMPLING[view]
+  const pageCurrent = () => generation === pollingGeneration && revision === samplingViewRevision
   try {
-    await renewBackgroundWindow(generation)
-    if (generation !== pollingGeneration) return
-    const frame = await readLiveSpectrum()
-    if (generation !== pollingGeneration) return
-    if (frame) {
-      spectrum.value = frame
-      lastFrameAt = performance.now()
+    // The firmware closes inactive Wi-Fi after leaving its setup page.
+    // Keep the session active even on views that do not request measurements.
+    if (instrument.value?.transport === 'Wi-Fi' && performance.now() >= nextWifiActivity) {
+      nextWifiActivity = performance.now() + WIFI_ACTIVITY_INTERVAL_MS
+      try {
+        await requestManagement({ action: 'capabilities' })
+      } catch {
+        // Retry on the next interval. Older firmware may reject this query.
+      }
+      if (generation !== pollingGeneration) return
     }
-    stale.value = performance.now() - lastFrameAt >= 7000
-    await pollMetric(generation)
-    if (generation !== pollingGeneration) return
-    if (performance.now() >= nextPowerRead) {
-      await pollPower(generation)
+    if (pageCurrent() && !flashSessionActive.value) {
+      await renewBackgroundWindow(generation, view)
+      if (pageCurrent() && plan.spectrum) {
+        const frame = await readLiveSpectrum()
+        if (pageCurrent()) {
+          if (frame) {
+            spectrum.value = frame
+            lastFrameAt = performance.now()
+          }
+          stale.value = performance.now() - lastFrameAt >= 7000
+        }
+      }
+      if (pageCurrent() && plan.metrics?.length) {
+        const kind = plan.metrics[metricCursor % plan.metrics.length]
+        metricCursor = (metricCursor + 1) % plan.metrics.length
+        await pollMetric(generation, kind, revision)
+      }
+      if (pageCurrent() && view === 'flicker' && performance.now() >= nextWaveformRead) {
+        await captureWaveform()
+      }
     }
     if (generation !== pollingGeneration) return
-    pollTimer = setTimeout(() => void pollLoop(generation), 240)
+    if (performance.now() >= nextPowerRead) await pollPower(generation)
+    if (generation === pollingGeneration) await pollRtc()
+    if (generation !== pollingGeneration) return
+    pollTimer = setTimeout(() => void pollLoop(generation), pageCurrent() ? 240 : 0)
   } catch (cause) {
     if (generation !== pollingGeneration) return
+    if (!pageCurrent()) {
+      pollTimer = setTimeout(() => void pollLoop(generation), 0)
+      return
+    }
     stopPolling()
     phase.value = 'lost'
-    console.error('read live spectrum', cause)
+    console.error('read live measurement', cause)
   }
 }
 
@@ -466,7 +574,9 @@ async function switchInstrumentPage(pageIndex: number, silent = false): Promise<
  */
 async function ensureViewDevicePage(view: ViewId = activeView.value): Promise<boolean> {
   if (!connected.value || !autoSyncPage.value || remotePageSupported.value === false) return false
-  const target = VIEW_TO_DEVICE_PAGE[view]
+  const target = view === 'ir'
+    ? irHighSpeedSupported.value === null ? undefined : irHighSpeedSupported.value ? 12 : 0
+    : VIEW_TO_DEVICE_PAGE[view]
   if (target === undefined) return false
   if (lastSyncedPage.value === target && !pendingSyncPromise) return false
   if (pendingSyncPromise && pendingSyncTarget === target) {
@@ -498,12 +608,20 @@ async function ensureViewDevicePage(view: ViewId = activeView.value): Promise<bo
   return run
 }
 
+watch(activeView, (view) => {
+  samplingViewRevision += 1
+  metricCursor = 0
+  lastWindowMask = 0
+  nextWindowRenewAt = 0
+  nextWaveformRead = 0
+  stale.value = false
+  if (view === 'spectrum') lastFrameAt = performance.now()
+}, { flush: 'sync' })
+
 watch(
-  [activeView, connected, autoSyncPage],
+  [activeView, connected, autoSyncPage, irHighSpeedSupported],
   ([view, isConn, enabled]) => {
     if (!isConn) return
-    nextWindowRenewAt = 0
-    void renewBackgroundWindow(pollingGeneration, desiredSamplingMask(view))
     if (enabled && VIEW_TO_DEVICE_PAGE[view] !== undefined) {
       void ensureViewDevicePage(view)
     }
@@ -511,23 +629,28 @@ watch(
 )
 
 async function captureWaveform() {
-  if (!connected.value || waveformBusy.value) return
+  if (!connected.value || activeView.value !== 'flicker' || waveformBusy.value || flashSessionActive.value) return
   const generation = pollingGeneration
+  const revision = samplingViewRevision
   const { copy } = useI18n()
   waveformBusy.value = true
-  waveformError.value = ''
   try {
     const result = await readFlickerWaveform()
-    if (generation !== pollingGeneration) return
-    waveform.value = result ?? undefined
-    if (!result) {
+    if (generation !== pollingGeneration || revision !== samplingViewRevision) return
+    if (result) {
+      waveform.value = result
+      waveformError.value = ''
+    } else {
       waveformError.value = copy.value.flicker.noWaveform
     }
   } catch (cause) {
-    if (generation !== pollingGeneration) return
+    if (generation !== pollingGeneration || revision !== samplingViewRevision) return
     waveformError.value = String(cause)
   } finally {
     if (generation === pollingGeneration) waveformBusy.value = false
+    if (generation === pollingGeneration && revision === samplingViewRevision) {
+      nextWaveformRead = performance.now() + WAVEFORM_REFRESH_MS
+    }
   }
 }
 
@@ -570,6 +693,11 @@ export function useInstrument() {
     connectedWifiIp,
     power,
     powerState,
+    rtc,
+    rtcBusy,
+    rtcError,
+    syncRtc,
+    configureRtc,
     spectrum,
     heldFrame,
     visibleFrame,
@@ -595,12 +723,14 @@ export function useInstrument() {
     syncingPage,
     lastSyncedPage,
     backgroundWindowSupported,
+    flashSessionActive,
     scan,
     connect,
     disconnect,
     toggleHold,
     switchInstrumentPage,
     ensureViewDevicePage,
+    irHighSpeedSupported,
     ensureBackgroundSampling,
     captureWaveform,
     startLifecycle,

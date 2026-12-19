@@ -14,6 +14,7 @@ import MeasurementChart from '../components/MeasurementChart.vue'
 import { useAppearance } from '../composables/useAppearance'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
+import { useSpectrumDisplay } from '../composables/useSpectrumDisplay'
 import { useToast } from '../composables/useToast'
 import { xyToCssColor } from '../services/chromaticityLocus'
 import { downloadTextFile, type MetricKind } from '../services/desktop'
@@ -42,7 +43,20 @@ const {
   toggleHold,
 } = useInstrument()
 
-const chartTab = ref<'spectrum' | 'raw'>('spectrum')
+const { showNir } = useSpectrumDisplay()
+const selectedChartTab = ref<'spectrum' | 'raw'>('spectrum')
+const chartTab = computed({
+  get: () => showNir.value ? 'raw' : selectedChartTab.value,
+  set: tab => { selectedChartTab.value = tab },
+})
+const displayedPeak = computed(() => {
+  if (!showNir.value) return peakWavelengthNm.value
+  if (visibleFrame.value?.flags && (visibleFrame.value.flags & 1)) return null
+  const peak = rawPoints.value.reduce<[number, number] | null>(
+    (best, point) => !best || point[1] > best[1] ? point : best, null,
+  )
+  return peak && peak[1] > 0 ? peak[0] : null
+})
 const tableOpen = ref(false)
 
 function metricStatusText(kind: MetricKind): string {
@@ -257,7 +271,7 @@ function exportCsv() {
           </div>
           <p class="panel-subtitle">
             <template v-if="chartTab === 'spectrum'">{{ copy.spectrum.hostEstimate }}</template>
-            <template v-else>{{ copy.spectrum.deviceReported }} · {{ copy.spectrum.nirNote }}</template>
+            <template v-else>{{ copy.spectrum.deviceReported }} · {{ showNir ? copy.spectrum.nirRangeNote : copy.spectrum.nirNote }}</template>
           </p>
         </div>
 
@@ -267,12 +281,14 @@ function exportCsv() {
               type="button"
               role="tab"
               :aria-selected="chartTab === 'spectrum'"
+              :disabled="showNir"
               @click="chartTab = 'spectrum'"
             >{{ copy.spectrum.reconstructed }}</button>
             <button
               type="button"
               role="tab"
               :aria-selected="chartTab === 'raw'"
+              :disabled="showNir"
               @click="chartTab = 'raw'"
             >{{ copy.spectrum.rawChannels }}</button>
           </div>
@@ -312,8 +328,9 @@ function exportCsv() {
         />
         <MeasurementChart
           v-else
-          kind="raw"
+          :kind="showNir ? 'rawSpectrum' : 'raw'"
           :points="rawPoints"
+          :peak-nm="showNir ? displayedPeak : null"
           :theme="theme"
           :x-label="copy.spectrum.nominalWavelength"
           :y-label="copy.spectrum.counts"
@@ -343,7 +360,7 @@ function exportCsv() {
       <dl class="telemetry-strip">
         <div class="telemetry-cell">
           <dt>{{ copy.spectrum.peakWavelength }}</dt>
-          <dd class="mono">{{ peakWavelengthNm != null ? `${peakWavelengthNm} nm` : '—' }}</dd>
+          <dd class="mono">{{ displayedPeak != null ? `${displayedPeak} nm` : '—' }}</dd>
         </div>
         <div class="telemetry-cell">
           <dt>{{ copy.spectrum.exposure }}</dt>

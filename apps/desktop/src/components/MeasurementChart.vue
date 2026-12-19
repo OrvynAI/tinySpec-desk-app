@@ -5,10 +5,12 @@ import { BarChart, LineChart, type BarSeriesOption, type LineSeriesOption } from
 import {
   GraphicComponent,
   GridComponent,
+  MarkAreaComponent,
   MarkPointComponent,
   TooltipComponent,
   type GraphicComponentOption,
   type GridComponentOption,
+  type MarkAreaComponentOption,
   type MarkPointComponentOption,
   type TooltipComponentOption,
 } from 'echarts/components'
@@ -28,6 +30,7 @@ use([
   LineChart,
   GraphicComponent,
   GridComponent,
+  MarkAreaComponent,
   MarkPointComponent,
   TooltipComponent,
   CanvasRenderer,
@@ -38,17 +41,24 @@ type ChartOption = ComposeOption<
   | LineSeriesOption
   | GraphicComponentOption
   | GridComponentOption
+  | MarkAreaComponentOption
   | MarkPointComponentOption
   | TooltipComponentOption
 >
 
 const props = defineProps<{
   points: [number, number][]
+  referencePoints?: [number, number][]
+  referenceLabel?: string
+  primaryLabel?: string
   xLabel: string
   yLabel: string
   theme: 'light' | 'dark'
-  kind: 'spectrum' | 'firmwareSpectrum' | 'waveform' | 'raw' | 'chromaticity' | 'cri'
+  kind: 'spectrum' | 'firmwareSpectrum' | 'waveform' | 'raw' | 'rawSpectrum' | 'chromaticity' | 'cri'
+  fixedWaveformLength?: number
   peakNm?: number | null
+  accentColor?: string
+  highlightBand?: [number, number]
 }>()
 
 const shell = ref<HTMLDivElement>()
@@ -56,6 +66,7 @@ const values = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
 const axisValues = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 2 })
 let chart: EChartsType | undefined
 let observer: ResizeObserver | undefined
+let waveformScale = 4
 
 const wavelengthStops = [
   { nm: 380, light: [115, 58, 184], dark: [188, 138, 255] },
@@ -106,6 +117,15 @@ function spectrumGradient() {
   }
 }
 
+function waveformMax() {
+  const peak = props.points.reduce((max, point) => Math.max(max, point[1]), 0)
+  const target = Math.max(4, Math.ceil(peak * 1.1))
+  waveformScale = target >= waveformScale || !props.points.length
+    ? target
+    : Math.max(target, waveformScale - Math.ceil((waveformScale - target) / 4))
+  return waveformScale
+}
+
 function update() {
   if (!chart || !shell.value) return
   const palette = getComputedStyle(shell.value)
@@ -120,6 +140,7 @@ function update() {
   const isFirmware = props.kind === 'firmwareSpectrum'
   const isSpectrum = props.kind === 'spectrum' || isFirmware
   const isRaw = props.kind === 'raw'
+  const isRawSpectrum = props.kind === 'rawSpectrum'
   const isCie = props.kind === 'chromaticity'
   const isCri = props.kind === 'cri'
   const isWave = props.kind === 'waveform'
@@ -130,7 +151,8 @@ function update() {
   const cieTop = 26
   const field = isCie ? chromaticityColorField() : undefined
   const gridLine = { lineStyle: { color: grid, width: 1 } }
-  const traceColor = isSpectrum ? spectrumGradient() : accent
+  const lineAccent = props.accentColor || accent
+  const traceColor = isSpectrum ? spectrumGradient() : lineAccent
 
   let series: ChartOption['series']
 
@@ -228,54 +250,86 @@ function update() {
     ]
   } else {
     const peakPoint =
-      isSpectrum && props.peakNm != null
+      (isSpectrum || isRawSpectrum) && props.peakNm != null
         ? props.points.find(([nm]) => nm === props.peakNm)
         : undefined
-    series = [
-      {
-        type: 'line',
-        name: props.yLabel,
-        encode: { x: 0, y: 1, tooltip: 1 },
-        data: props.points,
-        showSymbol: props.points.length === 1,
-        symbol: 'circle',
-        symbolSize: 6,
-        smooth: isSpectrum ? 0.12 : false,
-        lineStyle: { color: traceColor, width: isSpectrum ? 2.4 : 1.8 },
-        itemStyle: { color: accent },
-        areaStyle: {
-          color: isSpectrum ? traceColor : css('--accent-soft'),
-          opacity: isSpectrum ? 0.2 : 0.65,
-        },
-        markPoint: peakPoint
+    const primarySeries: LineSeriesOption = {
+      type: 'line',
+      name: props.primaryLabel || props.yLabel,
+      encode: { x: 0, y: 1, tooltip: 1 },
+      data: props.points,
+      showSymbol: isRawSpectrum || props.points.length === 1,
+      symbol: 'circle',
+      symbolSize: 6,
+      smooth: isSpectrum ? 0.12 : false,
+      lineStyle: { color: traceColor, width: isSpectrum ? 2.4 : 1.8 },
+      itemStyle: { color: lineAccent },
+      areaStyle: {
+        color: isSpectrum ? traceColor : props.accentColor ? props.accentColor : css('--accent-soft'),
+        opacity: isSpectrum ? 0.2 : props.accentColor ? 0.16 : 0.65,
+      },
+      z: 5,
+      markArea:
+        isSpectrum && props.highlightBand
           ? {
-              symbol: 'circle',
-              symbolSize: 8,
+              silent: true,
               itemStyle: {
-                color: wavelengthColor(peakPoint[0]),
-                borderColor: surface,
-                borderWidth: 2,
-              },
-              label: {
-                show: true,
-                position: 'top',
-                distance: 6,
-                formatter: `${peakPoint[0]} nm`,
-                color: primary,
-                backgroundColor: surface,
-                borderColor: border,
+                color: props.theme === 'dark' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(37, 99, 235, 0.10)',
+                borderColor: props.theme === 'dark' ? 'rgba(56, 189, 248, 0.45)' : 'rgba(37, 99, 235, 0.35)',
                 borderWidth: 1,
-                borderRadius: 4,
-                padding: [2, 6],
-                fontSize: 11,
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                borderType: 'dashed',
               },
-              data: [{ name: 'Peak', coord: peakPoint }],
+              data: [[{ xAxis: props.highlightBand[0] }, { xAxis: props.highlightBand[1] }]],
             }
           : undefined,
-      },
-    ]
+      markPoint: peakPoint
+        ? {
+            symbol: 'circle',
+            symbolSize: 8,
+            itemStyle: {
+              color: wavelengthColor(peakPoint[0]),
+              borderColor: surface,
+              borderWidth: 2,
+            },
+            label: {
+              show: true,
+              position: 'top',
+              distance: 6,
+              formatter: `${peakPoint[0]} nm`,
+              color: primary,
+              backgroundColor: surface,
+              borderColor: border,
+              borderWidth: 1,
+              borderRadius: 4,
+              padding: [2, 6],
+              fontSize: 11,
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            },
+            data: [{ name: 'Peak', coord: peakPoint }],
+          }
+        : undefined,
+    }
+    const refStroke = props.theme === 'dark' ? 'rgba(148, 163, 184, 0.85)' : 'rgba(100, 116, 139, 0.88)'
+    const referenceSeries: LineSeriesOption[] =
+      isSpectrum && props.referencePoints?.length
+        ? [
+            {
+              type: 'line',
+              name: props.referenceLabel || 'Reference',
+              encode: { x: 0, y: 1, tooltip: 1 },
+              data: props.referencePoints,
+              showSymbol: false,
+              smooth: 0.12,
+              lineStyle: { color: refStroke, width: 1.8, type: 'dashed' },
+              itemStyle: { color: refStroke },
+              z: 3,
+            },
+          ]
+        : []
+    series = [...referenceSeries, primarySeries]
   }
+
+  const hasPlotData = props.points.length > 0 || (props.referencePoints?.length ?? 0) > 0
 
   const option: ChartOption = {
     animation: false,
@@ -302,15 +356,17 @@ function update() {
         : isCri
           ? props.points.map(([idx]) => `R${idx}`)
           : undefined,
-      min: isRaw || isCri ? undefined : isCie ? 0 : isSpectrum ? (isFirmware ? 380 : 400) : 1,
+      min: isRaw || isCri ? undefined : isCie ? 0 : isRawSpectrum ? 380 : isSpectrum ? (isFirmware ? 380 : 400) : 1,
       max:
         isRaw || isCri
           ? undefined
           : isCie
             ? chromaticityAxisMax
-            : isSpectrum
-              ? (isFirmware ? 780 : 750)
-              : Math.max(2, props.points.length),
+            : isRawSpectrum
+              ? 900
+              : isSpectrum
+                ? (isFirmware ? 780 : 750)
+              : props.fixedWaveformLength ?? Math.max(2, props.points.length),
       minInterval: isCie ? 0.1 : 1,
       interval: isCie ? 0.1 : undefined,
       splitNumber: compact ? 4 : 7,
@@ -324,21 +380,21 @@ function update() {
       splitLine: { show: !isRaw && !isCri, ...gridLine },
       axisPointer: {
         label: { show: false },
-        lineStyle: { color: accent, type: 'dashed', width: 1 },
+        lineStyle: { color: lineAccent, type: 'dashed', width: 1 },
       },
     },
     yAxis: {
       type: 'value',
-      min: isWave ? undefined : isCri ? (v => Math.min(0, Math.floor(v.min / 10) * 10)) : 0,
-      max: isCie ? chromaticityAxisMax : isSpectrum ? 1 : isCri ? 100 : undefined,
+      min: isWave && !props.fixedWaveformLength ? undefined : isCri ? (v => Math.min(0, Math.floor(v.min / 10) * 10)) : 0,
+      max: isCie ? chromaticityAxisMax : isSpectrum ? 1 : isCri ? 100 : props.fixedWaveformLength ? waveformMax() : undefined,
       interval: isCie ? 0.1 : isSpectrum ? 0.25 : isCri ? 20 : undefined,
-      scale: isWave,
+      scale: isWave && !props.fixedWaveformLength,
       minInterval: isSpectrum || isCie ? undefined : 1,
       splitNumber: 4,
       name: props.yLabel,
       nameTextStyle: { color: muted, align: 'left', fontSize: 11.5 },
       axisLabel: {
-        show: isCie || isCri || props.points.length > 0,
+        show: isCie || isCri || hasPlotData,
         color: muted,
         fontSize: 11,
         formatter: (value: number) => axisValues.format(value),
@@ -346,7 +402,7 @@ function update() {
       splitLine: gridLine,
     },
     tooltip: {
-      show: props.points.length > 0,
+      show: hasPlotData,
       trigger: isCie ? 'item' : 'axis',
       confine: true,
       backgroundColor: surface,
@@ -365,8 +421,33 @@ function update() {
 }
 
 watch(
-  () => [props.points, props.theme, props.xLabel, props.yLabel, props.kind, props.peakNm],
-  update,
+  () => [
+    props.points,
+    props.referencePoints,
+    props.referenceLabel,
+    props.primaryLabel,
+    props.theme,
+    props.xLabel,
+    props.yLabel,
+    props.kind,
+    props.peakNm,
+    props.fixedWaveformLength,
+    props.accentColor,
+    props.highlightBand,
+  ],
+  (current, previous) => {
+    const onlyPointsChanged = current[0] !== previous[0] &&
+      current.slice(1).every((value, index) => value === previous[index + 1])
+    if (chart && props.kind === 'waveform' && props.fixedWaveformLength && onlyPointsChanged) {
+      chart.setOption({
+        series: [{ data: props.points, showSymbol: props.points.length === 1 }],
+        yAxis: { max: waveformMax(), axisLabel: { show: props.points.length > 0 } },
+        tooltip: { show: props.points.length > 0 },
+      })
+    } else {
+      update()
+    }
+  },
   { flush: 'post' },
 )
 
@@ -402,7 +483,8 @@ onUnmounted(() => {
   width: 100%;
 }
 [data-kind="spectrum"],
-[data-kind="firmwareSpectrum"] {
+[data-kind="firmwareSpectrum"],
+[data-kind="rawSpectrum"] {
   height: clamp(250px, 40vh, 380px);
 }
 [data-kind="raw"] {

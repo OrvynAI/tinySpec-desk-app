@@ -1,7 +1,10 @@
 use device_core::{DriverRegistry, RuntimeTransport};
 use measurement_service::LiveMeasurement;
 use serde::Serialize;
-use std::{net::SocketAddrV4, time::Duration};
+use std::{
+    net::SocketAddrV4,
+    time::{Duration, Instant},
+};
 use tauri::State;
 use tinyspec_transports::{usb, wifi};
 use tokio::sync::Mutex;
@@ -14,13 +17,42 @@ use {
 
 pub type MeasurementState = Mutex<DesktopMeasurement>;
 
-#[derive(Default)]
 pub struct DesktopMeasurement {
     live: LiveMeasurement,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     ble_scan: Option<BleScan>,
     discovered: Vec<DeviceCandidate>,
     connected_id: Option<String>,
+    connected_serial: Option<String>,
+    ir_high_speed_supported: Option<bool>,
+    ir_legacy_window_at: Option<Instant>,
+    ir_detector: measurement_service::IrDetector,
+    ir_last_timestamp: Option<u32>,
+    ir_last_frame_at: Option<Instant>,
+    ir_last_reading: Option<measurement_service::IrReading>,
+    glass_reference: Option<measurement_service::GlassSample>,
+    glass_latest: Option<(measurement_service::GlassSample, Instant)>,
+}
+
+impl Default for DesktopMeasurement {
+    fn default() -> Self {
+        Self {
+            live: LiveMeasurement::default(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            ble_scan: None,
+            discovered: Vec::new(),
+            connected_id: None,
+            connected_serial: None,
+            ir_high_speed_supported: None,
+            ir_legacy_window_at: None,
+            ir_detector: measurement_service::IrDetector::new(64, 3, 12),
+            ir_last_timestamp: None,
+            ir_last_frame_at: None,
+            ir_last_reading: None,
+            glass_reference: None,
+            glass_latest: None,
+        }
+    }
 }
 
 impl DesktopMeasurement {
@@ -37,6 +69,15 @@ impl DesktopMeasurement {
 
     pub async fn disconnect(&mut self) -> Result<(), device_core::DeviceError> {
         self.connected_id = None;
+        self.connected_serial = None;
+        self.ir_high_speed_supported = None;
+        self.ir_legacy_window_at = None;
+        self.ir_detector.reset();
+        self.ir_last_timestamp = None;
+        self.ir_last_frame_at = None;
+        self.ir_last_reading = None;
+        self.glass_reference = None;
+        self.glass_latest = None;
         self.live.disconnect().await
     }
 
@@ -173,18 +214,24 @@ async fn scan_wifi() -> Result<Vec<DeviceCandidate>, String> {
         for endpoint in batch.iter().cloned() {
             let client = client.clone();
             tasks.spawn(async move {
-                let mut link = wifi::WifiLink::with_endpoint(client, endpoint.address);
-                let identity = tinyspec_driver::probe_runtime(&mut link, Duration::from_secs(2))
-                    .await
-                    .ok()?;
-                if endpoint.serial.is_some() && endpoint.serial != identity.serial_number {
-                    return None;
-                }
+                // STA advertises its identity over DNS-SD. Probing it over
+                // HTTP during discovery would keep Wi-Fi awake after disconnect.
+                // The connection path verifies the advertised serial.
+                let serial = match endpoint.serial {
+                    Some(serial) => Some(serial),
+                    None => {
+                        let mut link = wifi::WifiLink::with_endpoint(client, endpoint.address);
+                        tinyspec_driver::probe_runtime(&mut link, Duration::from_secs(2))
+                            .await
+                            .ok()?
+                            .serial_number
+                    }
+                };
                 Some(DeviceCandidate {
                     id: format!("wifi:{}", endpoint.address),
-                    name: identity.model,
+                    name: "TinySpec".into(),
                     transport: "Wi-Fi",
-                    serial: identity.serial_number,
+                    serial,
                 })
             });
         }
@@ -313,6 +360,7 @@ pub async fn connect_tinyspec(
         protocol_version: identity.protocol_version,
         transport: candidate.transport,
     };
+    state.connected_serial = info.serial_number.clone();
     state.live.start(session);
     state.connected_id = Some(id);
     Ok(info)
@@ -588,6 +636,20 @@ pub async fn read_flicker_waveform(
 )]
 pub enum ManagementAction {
     Capabilities,
+    RtcStatus {
+        device_id: String,
+    },
+    RtcSync {
+        device_id: String,
+        serial: String,
+        automatic: bool,
+    },
+    RtcConfigure {
+        device_id: String,
+        serial: String,
+        sources: u32,
+        interval: u32,
+    },
     Settings,
     SetField {
         field: u32,
@@ -600,6 +662,10 @@ pub enum ManagementAction {
     RecorderStatus,
     Power,
     WifiProfiles,
+    WifiStatus,
+    WifiScan { index: Option<u8> },
+    FlashPagePreference { value: Option<bool> },
+    ForgetWifi,
     SaveWifiProfile {
         ssid: String,
         password: String,
@@ -608,6 +674,14 @@ pub enum ManagementAction {
         ssid: Vec<u8>,
     },
     ConnectSavedWifi,
+    FlashControl {
+        op: u8,
+        config: Option<Vec<u8>>,
+    },
+    DisplayPreference {
+        kind: u8,
+        value: Option<u8>,
+    },
     Configure {
         interval: u32,
         flush: u32,
@@ -631,18 +705,61 @@ pub async fn manage_tinyspec(
     let limit = Duration::from_secs(2);
     let request = match action {
         Capabilities => Request::Capabilities,
+        RtcStatus { device_id } => {
+            if state.connected_id.as_deref() != Some(&device_id) {
+                return Err("RTC target changed".into());
+            }
+            Request::RtcStatus
+        }
+        RtcSync {
+            device_id,
+            serial,
+            automatic,
+        } => {
+            if state.connected_id.as_deref() != Some(&device_id)
+                || state.connected_serial.as_deref() != Some(&serial)
+            {
+                return Err("RTC target changed".into());
+            }
+            let source = match device_id.split_once(':').map(|(transport, _)| transport) {
+                Some("usb") => 1,
+                Some("ble") => 2,
+                Some("wifi") => 4,
+                _ => return Err("Unknown RTC transport".into()),
+            };
+            Request::RtcSync { source, automatic }
+        }
+        RtcConfigure {
+            device_id,
+            serial,
+            sources,
+            interval,
+        } => {
+            if state.connected_id.as_deref() != Some(&device_id)
+                || state.connected_serial.as_deref() != Some(&serial)
+            {
+                return Err("RTC target changed".into());
+            }
+            Request::RtcConfigure { sources, interval }
+        }
         Settings => Request::ReadSettings,
         SetField { field, value } => Request::SetField(field, value),
         SetPageOrder { order } => Request::SetPageOrder(order),
         ResetSettings => Request::ResetSettings,
         Power => Request::ReadPower,
         WifiProfiles => Request::ReadWifiProfiles,
+        WifiStatus => Request::ReadWifiStatus,
+        WifiScan { index } => Request::WifiScan(index),
+        FlashPagePreference { value } => Request::FlashPagePreference(value),
+        ForgetWifi => Request::ForgetWifi,
         SaveWifiProfile { ssid, password } => Request::SaveWifiProfile {
             ssid: ssid.into_bytes(),
             password: password.into_bytes(),
         },
         RemoveWifiProfile { ssid } => Request::RemoveWifiProfile(ssid),
         ConnectSavedWifi => Request::ConnectSavedWifi,
+        FlashControl { op, config } => Request::FlashControl { op, config },
+        DisplayPreference { kind, value } => Request::DisplayPreference { kind, value },
         RecorderStatus => Request::RecorderStatus,
         Configure { interval, flush } => Request::ConfigureRecorder(interval, flush),
         ReadPage {
@@ -668,6 +785,810 @@ pub async fn manage_tinyspec(
         .manage(request, limit)
         .await
         .map_err(|e| e.to_string())
+}
+
+async fn fetch_coherent_spectrum_and_color(
+    live: &mut LiveMeasurement,
+    limit: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use device_core::RuntimeQuery;
+
+    let read_u32 = |buf: &[u8], byte_offset: usize| -> u32 {
+        u32::from_le_bytes(buf[byte_offset..byte_offset + 4].try_into().unwrap())
+    };
+    async fn fetch_color(live: &mut LiveMeasurement, limit: Duration) -> Result<Vec<u8>, String> {
+        let bytes = live
+            .query_runtime(RuntimeQuery::SensorCache, Some(5), limit)
+            .await
+            .map_err(|error| error.to_string())?;
+        if bytes.len() != 96 {
+            return Err(format!(
+                "Invalid color cache response length ({})",
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    }
+    async fn fetch_spec(live: &mut LiveMeasurement, limit: Duration) -> Result<Vec<u8>, String> {
+        let bytes = live
+            .query_runtime(RuntimeQuery::Spectrum, None, limit)
+            .await
+            .map_err(|error| error.to_string())?;
+        if bytes.len() != 964 {
+            return Err(format!(
+                "Invalid instrument spectrum response length ({})",
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    }
+
+    // Fetch the small 96-byte color frame FIRST, then the 964-byte spectrum (which
+    // snapshots on chunk 0 over BLE/USB/Wi-Fi). This keeps both snapshots within one
+    // round-trip instead of spanning the multi-chunk spectrum transfer (~200-400 ms on BLE).
+    let mut color = fetch_color(live, limit).await?;
+    let mut spec = fetch_spec(live, limit).await?;
+    for _ in 0..2 {
+        let color_ts = read_u32(&color, 4);
+        let spec_ts = read_u32(&spec, 96);
+        if color_ts == spec_ts {
+            return Ok((spec, color));
+        }
+        color = fetch_color(live, limit).await?;
+        if read_u32(&color, 4) == spec_ts {
+            return Ok((spec, color));
+        }
+        spec = fetch_spec(live, limit).await?;
+    }
+    let spec_ts = read_u32(&spec, 96);
+    if read_u32(&color, 4) != spec_ts {
+        if let Ok(post_color) = fetch_color(live, limit).await {
+            if read_u32(&post_color, 4) == spec_ts {
+                return Ok((spec, post_color));
+            }
+            if read_u32(&post_color, 4).abs_diff(spec_ts) < read_u32(&color, 4).abs_diff(spec_ts) {
+                color = post_color;
+            }
+        }
+    }
+    Ok((spec, color))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlueLightReading {
+    state: &'static str,
+    band: Option<u8>,
+    slider_position: Option<f64>,
+    h_percent: Option<f64>,
+    lux: Option<f64>,
+    e_thr_lux: Option<f64>,
+    k_bv_w_per_lm: Option<f64>,
+    e_b_w_per_m2: Option<f64>,
+    blue_share_percent: Option<f64>,
+    timestamp_ms: u32,
+    same_frame: bool,
+    frame_delta_ms: u32,
+    calibration_id: u32,
+    model_id: u32,
+    points: Vec<(u16, f64)>,
+}
+
+#[tauri::command]
+pub async fn read_blue_light_screening(
+    state: State<'_, MeasurementState>,
+) -> Result<BlueLightReading, String> {
+    use measurement_service::{
+        compute_blue_light_screening, BlueLightInput, BlueLightState, BLUE_DEFAULT_GAIN_PPM,
+        BLUE_DEFAULT_MIN_MILLILUX,
+    };
+
+    let limit = Duration::from_secs(3);
+    let (spec_bytes, color_bytes) = {
+        let mut guard = state.lock().await;
+        fetch_coherent_spectrum_and_color(&mut guard.live, limit).await?
+    };
+    let read_u32 = |buf: &[u8], byte_offset: usize| -> u32 {
+        u32::from_le_bytes(buf[byte_offset..byte_offset + 4].try_into().unwrap())
+    };
+    let spec = &spec_bytes[96..];
+    let spec_ts = read_u32(spec, 0);
+    let spec_flags = read_u32(spec, 4);
+    let spec_valid = read_u32(spec, 8) != 0;
+    let spec_cal_id = read_u32(spec, 12);
+    let spec_model_id = read_u32(spec, 16);
+    let spec_int_us = read_u32(spec, 20);
+    let spec_gain_milli = read_u32(spec, 24);
+    let spec_status = read_u32(spec, 28);
+    let mut values = [0u16; 401];
+    for (idx, slot) in values.iter_mut().enumerate() {
+        let offset = 64 + idx * 2;
+        *slot = u16::from_le_bytes([spec[offset], spec[offset + 1]]);
+    }
+
+    let color_ts = read_u32(&color_bytes, 4);
+    let color_int_us = read_u32(&color_bytes, 8);
+    let color_gain_milli = read_u32(&color_bytes, 12);
+    let color_flags = read_u32(&color_bytes, 16);
+    let color_count = read_u32(&color_bytes, 20);
+    let tcs_millilux = (color_count >= 13).then(|| read_u32(&color_bytes, 24 + 11 * 4));
+    let color_cal_id = if color_count >= 13 {
+        read_u32(&color_bytes, 24 + 12 * 4)
+    } else {
+        0
+    };
+
+    let frame_delta_ms = spec_ts.abs_diff(color_ts);
+    let same_frame = frame_delta_ms == 0;
+    // If slow link RTT prevented exact millisecond equality even after retries, allow a
+    // steady-state adjacent frame pair that shares identical exposure and calibration ID.
+    let coherent_adjacent = !same_frame
+        && frame_delta_ms <= 1_500
+        && spec_valid
+        && spec_cal_id != 0
+        && color_cal_id == spec_cal_id
+        && spec_int_us == color_int_us
+        && spec_gain_milli == color_gain_milli
+        && ((spec_flags | color_flags) & tinyspec_driver::SPECTRUM_SATURATED) == 0;
+
+    let screening = compute_blue_light_screening(&BlueLightInput {
+        spectrum_values: &values,
+        spectrum_valid: spec_valid,
+        spectrum_flags: spec_flags,
+        spectrum_status: spec_status,
+        spectrum_model_id: spec_model_id,
+        spectrum_calibration_id: spec_cal_id,
+        spectrum_timestamp_ms: spec_ts,
+        color_timestamp_ms: if coherent_adjacent { spec_ts } else { color_ts },
+        color_flags,
+        color_calibration_id: color_cal_id,
+        tcs_millilux,
+        gain_ppm: BLUE_DEFAULT_GAIN_PPM,
+        min_millilux: BLUE_DEFAULT_MIN_MILLILUX,
+    });
+    let state_label = match screening.state {
+        BlueLightState::Ok => "ok",
+        BlueLightState::Low => "low",
+        BlueLightState::Saturated => "saturated",
+        BlueLightState::Coverage => "coverage",
+        BlueLightState::Invalid => "invalid",
+        BlueLightState::Range => "range",
+    };
+    let points = if spec_valid {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (380 + i as u16, f64::from(v) / 65_535.0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(BlueLightReading {
+        state: state_label,
+        band: screening.band,
+        slider_position: screening.slider_position,
+        h_percent: screening.h_percent,
+        lux: screening.lux,
+        e_thr_lux: screening.e_thr_lux,
+        k_bv_w_per_lm: screening.k_bv_w_per_lm,
+        e_b_w_per_m2: screening.e_b_w_per_m2,
+        blue_share_percent: screening.blue_share_percent,
+        timestamp_ms: spec_ts,
+        same_frame,
+        frame_delta_ms,
+        calibration_id: spec_cal_id,
+        model_id: spec_model_id,
+        points,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IrDetectionSnapshot {
+    high_speed: bool,
+    timestamp_ms: u32,
+    integration_us: u32,
+    gain_milli: u32,
+    flags: u32,
+    nir_counts: u32,
+    vis_counts: u32,
+    ready: bool,
+    detected: bool,
+    clipped: bool,
+    device_ir_exclusive: bool,
+    stale: bool,
+    strength: u32,
+    background: u32,
+    peak: u32,
+    history: Vec<u32>,
+}
+
+// Runtime 0x69 returns the same 64-sample cache used by the device display.
+fn decode_ir_snapshot(raw: &[u8]) -> Result<IrDetectionSnapshot, String> {
+    if raw.len() != 156 {
+        return Err(format!(
+            "Invalid high-speed IR frame length ({})",
+            raw.len()
+        ));
+    }
+    let word = |index: usize| u32::from_le_bytes(raw[index * 4..index * 4 + 4].try_into().unwrap());
+    let count = word(6) as usize;
+    if count > 64 {
+        return Err("Invalid high-speed IR sample count".into());
+    }
+    let flags = word(1);
+    Ok(IrDetectionSnapshot {
+        high_speed: true,
+        timestamp_ms: word(0),
+        integration_us: 2002,
+        gain_milli: word(2),
+        flags,
+        nir_counts: 0,
+        vis_counts: 0,
+        ready: flags & 1 != 0,
+        detected: flags & 2 != 0,
+        clipped: flags & 4 != 0,
+        device_ir_exclusive: false,
+        stale: false,
+        strength: word(3),
+        background: word(4),
+        peak: word(5),
+        history: raw[28..28 + count * 2]
+            .chunks_exact(2)
+            .map(|sample| u32::from(u16::from_le_bytes(sample.try_into().unwrap())))
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod ir_protocol_tests {
+    use super::decode_ir_snapshot;
+
+    #[test]
+    fn decodes_device_waveform_and_rejects_invalid_frames() {
+        let mut raw = [0u8; 156];
+        for (i, value) in [1234u32, 3, 8000, 18, 55, 23, 3].into_iter().enumerate() {
+            raw[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        raw[28..34].copy_from_slice(&[1, 0, 0, 1, 18, 0]);
+        let snapshot = decode_ir_snapshot(&raw).unwrap();
+        assert!(snapshot.high_speed && snapshot.ready && snapshot.detected);
+        assert_eq!(snapshot.timestamp_ms, 1234);
+        assert_eq!(snapshot.integration_us, 2002);
+        assert_eq!(snapshot.gain_milli, 8000);
+        assert_eq!(snapshot.history, [1, 256, 18]);
+        assert!(decode_ir_snapshot(&raw[..155]).is_err());
+        raw[24] = 65;
+        assert!(decode_ir_snapshot(&raw).is_err());
+    }
+}
+
+#[tauri::command]
+pub async fn read_ir_detection(
+    reset_mode: Option<String>,
+    state: State<'_, MeasurementState>,
+) -> Result<IrDetectionSnapshot, String> {
+    use device_core::RuntimeQuery;
+    const SENSOR_NEED_IR: u32 = 32;
+
+    let mut guard = state.lock().await;
+    if guard.ir_high_speed_supported != Some(false) {
+        let reset = match reset_mode.as_deref() {
+            Some("peak") => 1,
+            Some("all") => 2,
+            _ => 0,
+        };
+        match guard
+            .live
+            .query_runtime(
+                RuntimeQuery::Infrared,
+                Some(reset),
+                Duration::from_millis(800),
+            )
+            .await
+        {
+            Ok(raw) => {
+                guard.ir_high_speed_supported = Some(true);
+                return decode_ir_snapshot(&raw);
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported)
+                    || error.to_string().contains("rejected (5)") =>
+            {
+                guard.ir_high_speed_supported = Some(false);
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if guard
+        .ir_legacy_window_at
+        .map_or(true, |at| at.elapsed() >= Duration::from_millis(750))
+    {
+        guard.ir_legacy_window_at = Some(Instant::now());
+        // Older firmware only supports the ordinary spectral cache.
+        let _ = guard
+            .request_sampling_window(1, 20, Duration::from_secs(1))
+            .await;
+    }
+    match reset_mode.as_deref() {
+        Some("all") => {
+            guard.ir_detector.reset();
+            guard.ir_last_timestamp = None;
+            guard.ir_last_frame_at = None;
+            guard.ir_last_reading = None;
+        }
+        Some("peak") => {
+            guard.ir_detector.reset_peak();
+            if let Some(reading) = guard.ir_last_reading.as_mut() {
+                reading.peak = 0;
+            }
+        }
+        _ => {}
+    }
+
+    // Check Runtime 0x62 sampling status (when supported) to detect whether the
+    // instrument's own IR TEST page holds exclusive 2 ms ownership of the TCS3448.
+    let (device_ms, device_ir_exclusive) = match guard
+        .live
+        .query_runtime(RuntimeQuery::SamplingStatus, None, Duration::from_secs(1))
+        .await
+    {
+        Ok(bytes) if bytes.len() >= 36 => {
+            let device_now = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let app_continuous = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            (Some(device_now), (app_continuous & SENSOR_NEED_IR) != 0)
+        }
+        _ => (None, false),
+    };
+
+    let raw = match guard
+        .live
+        .query_runtime(RuntimeQuery::SensorCache, Some(1), Duration::from_secs(2))
+        .await
+    {
+        Ok(raw) => raw,
+        Err(_) if device_ir_exclusive => {
+            let last = guard.ir_last_reading.clone();
+            return Ok(IrDetectionSnapshot {
+                high_speed: false,
+                timestamp_ms: guard.ir_last_timestamp.unwrap_or(0),
+                integration_us: 0,
+                gain_milli: 0,
+                flags: 0,
+                nir_counts: 0,
+                vis_counts: 0,
+                ready: false,
+                detected: false,
+                clipped: false,
+                device_ir_exclusive: true,
+                stale: true,
+                strength: 0,
+                background: last.as_ref().map_or(0, |r| r.background),
+                peak: last.as_ref().map_or(0, |r| r.peak),
+                history: last.map_or_else(Vec::new, |r| r.history),
+            });
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if raw.len() != 96 {
+        return Err(format!("Invalid raw spectral frame length ({})", raw.len()));
+    }
+    let word = |idx: usize| u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap());
+    let timestamp_ms = word(1);
+    let integration_us = word(2);
+    let gain_milli = word(3);
+    let flags = word(4);
+    let count = word(5);
+    if count < 5 {
+        return Err("Incomplete raw spectral channels for IR detection".into());
+    }
+    let nir_counts = word(6 + 3);
+    let vis_counts = word(6 + 4);
+    let clipped = (flags & tinyspec_driver::SPECTRUM_SATURATED) != 0;
+
+    let reading = if device_ir_exclusive {
+        guard
+            .ir_last_reading
+            .clone()
+            .unwrap_or(measurement_service::IrReading {
+                ready: false,
+                detected: false,
+                clipped: false,
+                strength: 0,
+                background: 0,
+                peak: 0,
+                history: Vec::new(),
+            })
+    } else if guard.ir_last_timestamp != Some(timestamp_ms) || guard.ir_last_reading.is_none() {
+        guard.ir_last_timestamp = Some(timestamp_ms);
+        guard.ir_last_frame_at = Some(Instant::now());
+        let next = guard.ir_detector.update_with_exposure(
+            nir_counts,
+            vis_counts,
+            integration_us,
+            gain_milli,
+            clipped,
+        );
+        guard.ir_last_reading = Some(next.clone());
+        next
+    } else {
+        guard.ir_last_reading.clone().unwrap()
+    };
+
+    let frame_age_stale = device_ms.is_some_and(|now| now.wrapping_sub(timestamp_ms) > 2_500)
+        || guard
+            .ir_last_frame_at
+            .is_some_and(|at| at.elapsed() > Duration::from_millis(2_500));
+    let stale = device_ir_exclusive || frame_age_stale;
+
+    Ok(IrDetectionSnapshot {
+        high_speed: false,
+        timestamp_ms,
+        integration_us,
+        gain_milli,
+        flags,
+        nir_counts,
+        vis_counts,
+        ready: reading.ready && !device_ir_exclusive,
+        detected: reading.detected && !device_ir_exclusive,
+        clipped: reading.clipped && !device_ir_exclusive,
+        device_ir_exclusive,
+        stale,
+        strength: if device_ir_exclusive {
+            0
+        } else {
+            reading.strength
+        },
+        background: reading.background,
+        peak: reading.peak,
+        history: reading.history,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlassSampleMeta {
+    lux: f64,
+    timestamp_ms: u32,
+    model_id: u32,
+    calibration_id: u32,
+    nir_counts: u32,
+    uv_counts: Option<u32>,
+    uv_valid: bool,
+}
+
+impl GlassSampleMeta {
+    fn from_sample(sample: &measurement_service::GlassSample) -> Self {
+        Self {
+            lux: f64::from(sample.millilux) / 1_000.0,
+            timestamp_ms: sample.timestamp_ms,
+            model_id: sample.model_id,
+            calibration_id: sample.calibration_id,
+            nir_counts: sample.raw_nir_counts,
+            uv_counts: sample.raw_uv_counts,
+            uv_valid: sample.uv_valid,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlassMetrics {
+    vlt_percent: f64,
+    irr855_percent: Option<f64>,
+    uvr_percent: Option<f64>,
+    blr_percent: Option<f64>,
+    delta_uv: f64,
+    scale_ratio: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlassMeasurementSnapshot {
+    stage: &'static str,
+    sample_state: &'static str,
+    uv_available: bool,
+    reference: Option<GlassSampleMeta>,
+    live: Option<GlassSampleMeta>,
+    metrics: Option<GlassMetrics>,
+    reference_points: Vec<(u16, f64)>,
+    live_points: Vec<(u16, f64)>,
+}
+
+#[tauri::command]
+pub async fn read_glass_measurement(
+    action: Option<String>,
+    state: State<'_, MeasurementState>,
+) -> Result<GlassMeasurementSnapshot, String> {
+    use device_core::RuntimeQuery;
+    use measurement_service::{
+        build_glass_sample, compare_glass_samples, normalize_glass_preview, GlassComparisonError,
+        GlassSampleError, GlassSampleInput, GlassUvInput,
+    };
+
+    let mode = action.as_deref();
+    if mode == Some("reset") {
+        let mut guard = state.lock().await;
+        guard.glass_reference = None;
+    }
+
+    if mode == Some("capture") {
+        let mut guard = state.lock().await;
+        if let Some((latest, captured_at)) = guard.glass_latest.clone() {
+            if captured_at.elapsed() <= Duration::from_secs(2) {
+                let reference_points = normalize_glass_preview(&latest);
+                let ref_meta = GlassSampleMeta::from_sample(&latest);
+                let uv_available = latest.uv_valid;
+                guard.glass_reference = Some(latest);
+                return Ok(GlassMeasurementSnapshot {
+                    stage: "live",
+                    sample_state: "waiting",
+                    uv_available,
+                    reference: Some(ref_meta),
+                    live: None,
+                    metrics: None,
+                    reference_points,
+                    live_points: Vec::new(),
+                });
+            }
+        }
+    }
+
+    let limit = Duration::from_secs(3);
+    let (spec_bytes, color_bytes, uv_bytes, ref_timestamp_ms) = {
+        let mut guard = state.lock().await;
+        let ref_ts = guard.glass_reference.as_ref().map(|r| r.timestamp_ms);
+        let (spec, color) = fetch_coherent_spectrum_and_color(&mut guard.live, limit).await?;
+        let uv = guard
+            .live
+            .query_runtime(RuntimeQuery::SensorCache, Some(2), Duration::from_secs(1))
+            .await
+            .ok();
+        (spec, color, uv, ref_ts)
+    };
+
+    if spec_bytes.len() != 964 {
+        return Err(format!(
+            "Invalid instrument spectrum response length ({})",
+            spec_bytes.len()
+        ));
+    }
+    if color_bytes.len() != 96 {
+        return Err(format!(
+            "Invalid color cache response length ({})",
+            color_bytes.len()
+        ));
+    }
+
+    let read_u32 = |buf: &[u8], byte_offset: usize| -> u32 {
+        u32::from_le_bytes(buf[byte_offset..byte_offset + 4].try_into().unwrap())
+    };
+
+    // First 96 bytes of 0x55 contain the same-exposure RuntimeSensorReading (raw spectral).
+    let raw = &spec_bytes[..96];
+    let raw_ts = read_u32(raw, 4);
+    let raw_integration_us = read_u32(raw, 8);
+    let raw_gain_milli = read_u32(raw, 12);
+    let raw_flags = read_u32(raw, 16);
+    let raw_count = read_u32(raw, 20);
+    let raw_nir_counts = if raw_count >= 4 {
+        read_u32(raw, 24 + 3 * 4)
+    } else {
+        0
+    };
+
+    // Remaining 868 bytes of 0x55 contain RuntimeSpectrum.
+    let spec = &spec_bytes[96..];
+    let spec_ts = read_u32(spec, 0);
+    let spec_flags = read_u32(spec, 4);
+    let spec_valid = read_u32(spec, 8) != 0;
+    let spec_model_id = read_u32(spec, 16);
+    let mut values = [0u16; 401];
+    for (idx, slot) in values.iter_mut().enumerate() {
+        let offset = 64 + idx * 2;
+        *slot = u16::from_le_bytes([spec[offset], spec[offset + 1]]);
+    }
+
+    let color_ts = read_u32(&color_bytes, 4);
+    let color_flags = read_u32(&color_bytes, 16);
+    let color_count = read_u32(&color_bytes, 20);
+    let color_x_micro = if color_count >= 2 {
+        read_u32(&color_bytes, 24)
+    } else {
+        0
+    };
+    let color_y_micro = if color_count >= 2 {
+        read_u32(&color_bytes, 24 + 4)
+    } else {
+        0
+    };
+    let tcs_millilux = (color_count >= 13).then(|| read_u32(&color_bytes, 24 + 11 * 4));
+    let color_cal_id = if color_count >= 13 {
+        read_u32(&color_bytes, 24 + 12 * 4)
+    } else {
+        0
+    };
+
+    let uv_input = uv_bytes.as_deref().and_then(|buf| {
+        if buf.len() != 96 {
+            return None;
+        }
+        let uv_ts = read_u32(buf, 4);
+        let uv_int = read_u32(buf, 8);
+        let uv_gain = read_u32(buf, 12);
+        let uv_flags = read_u32(buf, 16);
+        let uv_count = read_u32(buf, 20);
+        if uv_count == 0 {
+            return None;
+        }
+        if let Some(ref_ts) = ref_timestamp_ms {
+            if (uv_ts.wrapping_sub(ref_ts) as i32) <= 0 {
+                return None;
+            }
+        }
+        let age_ms = spec_ts.abs_diff(uv_ts);
+        if age_ms > 5_000 {
+            return None;
+        }
+        Some(GlassUvInput {
+            counts: read_u32(buf, 24),
+            integration_us: uv_int,
+            gain_milli: uv_gain,
+            flags: uv_flags,
+            timestamp_ms: uv_ts,
+        })
+    });
+
+    let sample_result = build_glass_sample(&GlassSampleInput {
+        spectrum_values: &values,
+        spectrum_valid: spec_valid,
+        spectrum_flags: spec_flags,
+        spectrum_timestamp_ms: spec_ts,
+        spectrum_model_id: spec_model_id,
+        color_timestamp_ms: color_ts,
+        color_flags,
+        color_x_micro,
+        color_y_micro,
+        tcs_millilux,
+        color_calibration_id: color_cal_id,
+        raw_timestamp_ms: raw_ts,
+        raw_flags,
+        raw_integration_us,
+        raw_gain_milli,
+        raw_nir_counts,
+        uv: uv_input,
+    });
+
+    let mut guard = state.lock().await;
+    if let Ok(sample) = &sample_result {
+        guard.glass_latest = Some((sample.clone(), Instant::now()));
+        if mode == Some("capture") {
+            let reference_points = normalize_glass_preview(sample);
+            let ref_meta = GlassSampleMeta::from_sample(sample);
+            let uv_available = sample.uv_valid;
+            guard.glass_reference = Some(sample.clone());
+            return Ok(GlassMeasurementSnapshot {
+                stage: "live",
+                sample_state: "waiting",
+                uv_available,
+                reference: Some(ref_meta),
+                live: None,
+                metrics: None,
+                reference_points,
+                live_points: Vec::new(),
+            });
+        }
+    }
+
+    let Some(reference) = guard.glass_reference.as_ref() else {
+        return match sample_result {
+            Ok(sample) => {
+                let uv_available = sample.uv_valid;
+                let live_points = normalize_glass_preview(&sample);
+                let live_meta = GlassSampleMeta::from_sample(&sample);
+                Ok(GlassMeasurementSnapshot {
+                    stage: "reference",
+                    sample_state: "ok",
+                    uv_available,
+                    reference: None,
+                    live: Some(live_meta),
+                    metrics: None,
+                    reference_points: Vec::new(),
+                    live_points,
+                })
+            }
+            Err(err) => {
+                let sample_state = match err {
+                    GlassSampleError::Saturated => "saturated",
+                    GlassSampleError::TimestampMismatch => "mismatch",
+                    GlassSampleError::Invalid => "invalid",
+                };
+                Ok(GlassMeasurementSnapshot {
+                    stage: "reference",
+                    sample_state,
+                    uv_available: uv_bytes.is_some(),
+                    reference: None,
+                    live: None,
+                    metrics: None,
+                    reference_points: Vec::new(),
+                    live_points: Vec::new(),
+                })
+            }
+        };
+    };
+
+    let ref_meta = GlassSampleMeta::from_sample(reference);
+    let fallback_ref_points = normalize_glass_preview(reference);
+    let uv_available = reference.uv_valid || uv_bytes.is_some();
+
+    match sample_result {
+        Ok(live) => {
+            if (live.timestamp_ms.wrapping_sub(reference.timestamp_ms) as i32) <= 0 {
+                return Ok(GlassMeasurementSnapshot {
+                    stage: "live",
+                    sample_state: "waiting",
+                    uv_available,
+                    reference: Some(ref_meta),
+                    live: None,
+                    metrics: None,
+                    reference_points: fallback_ref_points,
+                    live_points: Vec::new(),
+                });
+            }
+            match compare_glass_samples(reference, &live) {
+                Ok(cmp) => {
+                    let live_meta = GlassSampleMeta::from_sample(&live);
+                    Ok(GlassMeasurementSnapshot {
+                        stage: "live",
+                        sample_state: "ok",
+                        uv_available: reference.uv_valid || live.uv_valid,
+                        reference: Some(ref_meta),
+                        live: Some(live_meta),
+                        metrics: Some(GlassMetrics {
+                            vlt_percent: cmp.vlt_percent,
+                            irr855_percent: cmp.irr855_percent,
+                            uvr_percent: cmp.uvr_percent,
+                            blr_percent: cmp.blr_percent,
+                            delta_uv: cmp.delta_uv,
+                            scale_ratio: f64::from(cmp.scale_q16) / 65_536.0,
+                        }),
+                        reference_points: cmp.reference_points,
+                        live_points: cmp.live_points,
+                    })
+                }
+                Err(GlassComparisonError::ModelChanged) => Ok(GlassMeasurementSnapshot {
+                    stage: "live",
+                    sample_state: "modelChanged",
+                    uv_available,
+                    reference: Some(ref_meta),
+                    live: None,
+                    metrics: None,
+                    reference_points: fallback_ref_points,
+                    live_points: Vec::new(),
+                }),
+            }
+        }
+        Err(err) => {
+            let sample_state = match err {
+                GlassSampleError::Saturated => "saturated",
+                GlassSampleError::TimestampMismatch => "mismatch",
+                GlassSampleError::Invalid => "invalid",
+            };
+            Ok(GlassMeasurementSnapshot {
+                stage: "live",
+                sample_state,
+                uv_available,
+                reference: Some(ref_meta),
+                live: None,
+                metrics: None,
+                reference_points: fallback_ref_points,
+                live_points: Vec::new(),
+            })
+        }
+    }
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]

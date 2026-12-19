@@ -24,6 +24,7 @@ import {
   isDesktopRuntime,
   listUsbUpdateTargets,
   onFirmwareUpdateProgress,
+  openSdkReleases,
   type FirmwareUpdateProgress,
   type RepositoryStatus,
   type UsbUpdateTarget,
@@ -51,14 +52,14 @@ const {
 } = useInstrument()
 
 const sources = [
-  { name: 'GitHub', url: 'https://github.com/OrvynAI/tinySpec/releases' },
   { name: 'Gitee', url: 'https://gitee.com/orvyn/tinySpec/releases' },
+  { name: 'GitHub', url: 'https://github.com/OrvynAI/tinySpec/releases' },
 ]
 
 const results = ref<RepositoryStatus[]>([])
 const checking = ref(false)
 const checkError = ref('')
-const selectedSource = ref('GitHub')
+const selectedSource = ref(sources[0].name)
 
 const transport = ref<UpdateTransport>(
   instrument.value?.transport === 'Wi-Fi'
@@ -232,6 +233,16 @@ async function refreshBle() {
   await scan(false)
 }
 
+async function openReleasePage(event: MouseEvent, source: string) {
+  if (!isDesktopRuntime()) return
+  event.preventDefault()
+  try {
+    await openSdkReleases(source)
+  } catch {
+    toast.error(copy.value.updates.openReleasesError)
+  }
+}
+
 async function check() {
   if (checking.value || installing.value) return
   checking.value = true
@@ -389,7 +400,8 @@ onUnmounted(() => {
             </span>
           </div>
           <a
-            :href="sourceStatus(source.name)?.release?.releaseUrl ?? source.url"
+            :href="source.url"
+            @click="openReleasePage($event, source.name)"
             target="_blank"
             rel="noopener noreferrer"
             class="btn btn-xs btn-ghost"

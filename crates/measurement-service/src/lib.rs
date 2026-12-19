@@ -6,7 +6,13 @@ use device_core::{
 };
 use std::time::Duration;
 
-pub use optics_core::estimate_daylight_uv;
+pub use optics_core::{
+    build_glass_sample, compare_glass_samples, compute_blue_light_screening, estimate_daylight_uv,
+    normalize_glass_preview, BlueLightInput, BlueLightScreening, BlueLightState, GlassComparison,
+    GlassComparisonError, GlassSample, GlassSampleError, GlassSampleInput, GlassUvInput,
+    IrDetector, IrReading, BLUE_DEFAULT_GAIN_PPM, BLUE_DEFAULT_MIN_MILLILUX,
+    GLASS_MIN_SIGNAL_COUNTS,
+};
 
 #[derive(Default)]
 pub struct LiveMeasurement {

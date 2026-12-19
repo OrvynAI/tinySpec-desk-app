@@ -107,6 +107,15 @@ pub struct FlickerWaveform {
 #[derive(Clone)]
 pub enum ManagementRequest {
     Capabilities,
+    RtcStatus,
+    RtcSync {
+        source: u32,
+        automatic: bool,
+    },
+    RtcConfigure {
+        sources: u32,
+        interval: u32,
+    },
     ReadSettings,
     SetField(u32, u32),
     SetPageOrder(Vec<u8>),
@@ -115,6 +124,8 @@ pub enum ManagementRequest {
     ReadPower,
     ReadWifiProfiles,
     ReadWifiStatus,
+    WifiScan(Option<u8>),
+    FlashPagePreference(Option<bool>),
     ForgetWifi,
     SaveWifiProfile {
         ssid: Vec<u8>,
@@ -165,6 +176,7 @@ pub enum RuntimeQuery {
     Power = 0x65,
     CommandCapabilities = 0x66,
     Settings = 0x67,
+    Infrared = 0x69,
 }
 
 pub const RUNTIME_QUERY_MAX: usize = 964;
@@ -195,6 +207,31 @@ pub trait RuntimeTransport: Send {
     /// Native sensor records use the same 24 little-endian words as GATT.
     fn sensor(&mut self, kind: u8, timeout: Duration) -> DeviceTask<'_, RuntimeReply> {
         Box::pin(async move { self.query(0x5e, &[kind], timeout).await })
+    }
+
+    /// Optional Wi-Fi HTTP portal endpoint (`GET /api/wifi/saved`, API 1.52).
+    /// Returns `Ok(None)` when unsupported by the transport or firmware.
+    fn list_saved_wifi_http(&mut self, _timeout: Duration) -> DeviceTask<'_, Option<Vec<Vec<u8>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Optional Wi-Fi HTTP portal endpoint (`POST /api/wifi/delete`, API 1.52).
+    /// Returns `Ok(None)` when unsupported by the transport or firmware.
+    fn delete_saved_wifi_http<'a>(
+        &'a mut self,
+        _ssid: &'a [u8],
+        _timeout: Duration,
+    ) -> DeviceTask<'a, Option<Vec<Vec<u8>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Flash page visibility is currently exposed only by the device HTTP portal.
+    fn flash_page_preference(
+        &mut self,
+        _value: Option<bool>,
+        _timeout: Duration,
+    ) -> DeviceTask<'_, Option<bool>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn capabilities(&self) -> &[Capability];

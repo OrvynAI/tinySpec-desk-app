@@ -2,6 +2,7 @@ fn main() {
     let commands = &[
         "scan_tinyspec",
         "check_sdk_releases",
+        "open_sdk_releases",
         "list_usb_update_targets",
         "install_sdk_runtime_usb",
         "install_sdk_app_usb",
@@ -15,6 +16,9 @@ fn main() {
         "read_live_spectrum",
         "read_live_metric",
         "read_flicker_waveform",
+        "read_blue_light_screening",
+        "read_glass_measurement",
+        "read_ir_detection",
         "disconnect_tinyspec",
     ];
     let manifest = tauri_build::AppManifest::new().commands(commands);

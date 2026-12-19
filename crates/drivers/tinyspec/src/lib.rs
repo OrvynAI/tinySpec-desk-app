@@ -200,8 +200,11 @@ impl DeviceSession for Session {
                 }
                 PrepareRecorder => (7, None),
                 StartRecorder => (8, None),
+                RtcStatus => return Ok(Vec::new()),
+                RtcSync { .. } | RtcConfigure { .. } => return Err(invalid("RTC unavailable")),
                 ReadWifiProfiles
                 | ReadWifiStatus
+                | WifiScan(_)
                 | ForgetWifi
                 | SaveWifiProfile { .. }
                 | RemoveWifiProfile(_)
@@ -211,7 +214,7 @@ impl DeviceSession for Session {
                 FlashControl { .. } => {
                     return Err(invalid("Flash measurement requires Runtime public commands"))
                 }
-                DisplayPreference { .. } => {
+                DisplayPreference { .. } | FlashPagePreference(_) => {
                     return Err(invalid("Display preferences require Runtime public commands"))
                 }
             };

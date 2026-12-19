@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { AudioLines, ChevronDown } from '@lucide/vue'
-import { computed, onActivated, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import EmptyDeviceState from '../components/EmptyDeviceState.vue'
 import MeasurementChart from '../components/MeasurementChart.vue'
 import { useAppearance } from '../composables/useAppearance'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
-import { SAMPLING_MASK } from '../services/desktop'
 
 const { theme } = useAppearance()
 const { copy, formatNumber } = useI18n()
@@ -19,33 +18,9 @@ const {
   waveformError,
   syncingPage,
   captureWaveform,
-  ensureBackgroundSampling,
 } = useInstrument()
 
 const tableOpen = ref(false)
-let syncSeq = 0
-
-async function syncAndCapture(auto = false) {
-  if (!connected.value) return
-  const ticket = ++syncSeq
-  const justEnabled = await ensureBackgroundSampling(SAMPLING_MASK.FLICKER)
-  if (justEnabled) {
-    await new Promise(resolve => setTimeout(resolve, 750))
-  }
-  if (ticket !== syncSeq || !connected.value) return
-  if (!auto || !waveform.value) {
-    await captureWaveform()
-  }
-}
-
-watch(connected, (isConn) => {
-  syncSeq += 1
-  if (isConn) void syncAndCapture(true)
-})
-
-onActivated(() => {
-  if (connected.value) void syncAndCapture(true)
-})
 
 const waveformPoints = computed<[number, number][]>(() =>
   waveform.value?.counts.map((count, index) => [index + 1, count]) ?? [],
@@ -87,7 +62,7 @@ const statusLabel = computed(() => {
           type="button"
           class="btn btn-primary"
           :disabled="waveformBusy"
-          @click="syncAndCapture(false)"
+          @click="captureWaveform"
         >
           <AudioLines :size="14" aria-hidden="true" />
           {{ waveformBusy ? copy.flicker.readingWaveform : copy.flicker.captureWaveform }}
@@ -161,7 +136,7 @@ const statusLabel = computed(() => {
           />
           <div v-if="!waveformPoints.length" class="plot-overlay">
             <div class="plot-overlay-card">
-              <strong>{{ copy.flicker.captureWaveform }}</strong>
+              <strong>{{ copy.flicker.waitingForWaveform }}</strong>
               <p>{{ copy.flicker.hint }}</p>
             </div>
           </div>

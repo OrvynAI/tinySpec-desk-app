@@ -6,8 +6,9 @@ mod releases;
 
 use device_core::DriverRegistry;
 use measurement::{
-    connect_tinyspec, disconnect_tinyspec, manage_tinyspec, read_flicker_waveform,
-    read_live_metric, read_live_spectrum, scan_tinyspec, MeasurementState,
+    connect_tinyspec, disconnect_tinyspec, manage_tinyspec, read_blue_light_screening,
+    read_flicker_waveform, read_glass_measurement, read_ir_detection, read_live_metric,
+    read_live_spectrum, scan_tinyspec, MeasurementState,
 };
 use tauri::Manager;
 
@@ -32,6 +33,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             scan_tinyspec,
             releases::check_sdk_releases,
+            releases::open_sdk_releases,
             releases::list_usb_update_targets,
             releases::install_sdk_runtime_usb,
             releases::install_sdk_app_usb,
@@ -45,6 +47,9 @@ fn main() {
             read_live_spectrum,
             read_live_metric,
             read_flicker_waveform,
+            read_blue_light_screening,
+            read_glass_measurement,
+            read_ir_detection,
             disconnect_tinyspec
         ])
         .setup(|app| {

@@ -340,3 +340,145 @@ async fn wifi_profiles_read() {
     );
     session.disconnect().await.unwrap();
 }
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[tokio::test]
+#[ignore = "requires a TinySpec on its Bluetooth page and switches its measurement pages"]
+async fn ble_page_sampling_flicker() {
+    use tinyspec_driver::{connect_ble_runtime, SERVICE_UUID, VALUE_UUID};
+    use tinyspec_transports::ble::BleScan;
+    let (scan, advertisements) = BleScan::discover(Duration::from_secs(5)).await.unwrap();
+    let device = advertisements
+        .iter()
+        .find(|adv| {
+            adv.name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("tinyspec"))
+                || adv
+                    .services
+                    .iter()
+                    .any(|uuid| uuid.as_u128() == SERVICE_UUID)
+        })
+        .expect("No TinySpec BLE advertisement");
+    let link = scan
+        .open(&device.id, SERVICE_UUID, VALUE_UUID)
+        .await
+        .unwrap();
+    let limit = Duration::from_secs(3);
+    let mut session = connect_ble_runtime(Box::new(link), limit).await.unwrap();
+    session
+        .query_runtime(RuntimeQuery::RemotePage, Some(0), limit)
+        .await
+        .unwrap();
+    session
+        .request_sampling_window(15, 20, limit)
+        .await
+        .unwrap();
+    let mut spectrum_stamps = Vec::new();
+    for _ in 0..15 {
+        if let Some(frame) = session.acquire_spectrum(limit).await.unwrap() {
+            if !spectrum_stamps.contains(&frame.timestamp_ms) {
+                spectrum_stamps.push(frame.timestamp_ms);
+            }
+        }
+        if spectrum_stamps.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(240)).await;
+    }
+    assert!(spectrum_stamps.len() >= 2, "Spectrum page never updated");
+    println!("Spectrum page timestamps: {spectrum_stamps:?}");
+    session
+        .query_runtime(RuntimeQuery::RemotePage, Some(5), limit)
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let mut next_renewal = start;
+    let mut stable_spectrum = None;
+    let mut flicker_stamps = Vec::new();
+    let mut full_waveforms = 0;
+    while start.elapsed() < Duration::from_secs(12) {
+        if std::time::Instant::now() >= next_renewal {
+            session.request_sampling_window(8, 20, limit).await.unwrap();
+            next_renewal = std::time::Instant::now() + Duration::from_millis(750);
+        }
+        if let MetricReading::Sample {
+            timestamp_ms,
+            value,
+            ..
+        } = session
+            .read_metric(Capability::Flicker, limit)
+            .await
+            .unwrap()
+        {
+            if !flicker_stamps.contains(&timestamp_ms) {
+                println!("Flicker {timestamp_ms}: {value:?}");
+                flicker_stamps.push(timestamp_ms);
+            }
+        }
+        let status = session
+            .query_runtime(RuntimeQuery::SamplingStatus, None, limit)
+            .await
+            .unwrap();
+        assert_eq!(status.len(), 36);
+        let word = |i: usize| u32::from_le_bytes(status[4 * i..4 * i + 4].try_into().unwrap());
+        println!(
+            "sampling time={} local={} remote={} spectrum={} flicker={}",
+            word(0),
+            word(1),
+            word(2),
+            word(5),
+            word(8)
+        );
+        if start.elapsed() >= Duration::from_secs(4) {
+            assert_eq!(word(1) & 1, 0, "Device continues requesting spectrum");
+            assert_eq!(word(2) & 1, 0, "Desktop spectrum lease remains active");
+            if let Some(stamp) = stable_spectrum {
+                assert_eq!(word(5), stamp, "Spectrum updated on flicker page");
+            }
+            stable_spectrum = Some(word(5));
+            if full_waveforms == 0 {
+                if let Some(wave) = session.read_flicker_waveform(limit).await.unwrap() {
+                    if wave.counts.len() == 512 {
+                        println!(
+                            "Waveform timestamp={}, samples={}",
+                            wave.timestamp_ms,
+                            wave.counts.len()
+                        );
+                        full_waveforms += 1;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(240)).await;
+    }
+    assert!(stable_spectrum.is_some());
+    assert!(
+        flicker_stamps.len() >= 3,
+        "Flicker cache did not refresh repeatedly"
+    );
+    assert!(
+        full_waveforms >= 1,
+        "No complete flicker waveform under the available light"
+    );
+    session
+        .query_runtime(RuntimeQuery::RemotePage, Some(0), limit)
+        .await
+        .unwrap();
+    let mut restored = false;
+    for _ in 0..15 {
+        if let Some(frame) = session.acquire_spectrum(limit).await.unwrap() {
+            if Some(frame.timestamp_ms) != stable_spectrum {
+                restored = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(240)).await;
+    }
+    assert!(restored, "Spectrum did not resume after returning");
+    session
+        .query_runtime(RuntimeQuery::RemotePage, Some(6), limit)
+        .await
+        .unwrap();
+    session.disconnect().await.unwrap();
+}

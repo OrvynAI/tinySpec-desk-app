@@ -5,9 +5,13 @@ import NavRail from './components/NavRail.vue'
 import ToastStack from './components/ToastStack.vue'
 import TopBar from './components/TopBar.vue'
 import { useInstrument, type ViewId } from './composables/useInstrument'
+import BlueLightView from './views/BlueLightView.vue'
 import ChromaticityView from './views/ChromaticityView.vue'
 import DiagnosticsView from './views/DiagnosticsView.vue'
+import FlashView from './views/FlashView.vue'
 import FlickerView from './views/FlickerView.vue'
+import GlassView from './views/GlassView.vue'
+import IrTestView from './views/IrTestView.vue'
 import LightQualityView from './views/LightQualityView.vue'
 import LiveSpectrumView from './views/LiveSpectrumView.vue'
 import PlantLightView from './views/PlantLightView.vue'
@@ -21,7 +25,11 @@ const viewRegistry: Record<ViewId, Component> = {
   spectrum: LiveSpectrumView,
   quality: LightQualityView,
   cie: ChromaticityView,
+  glass: GlassView,
+  blueLight: BlueLightView,
   flicker: FlickerView,
+  flash: FlashView,
+  ir: IrTestView,
   uv: UltravioletView,
   plant: PlantLightView,
   settings: SettingsView,
