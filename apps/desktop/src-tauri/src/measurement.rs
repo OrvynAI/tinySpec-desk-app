@@ -715,6 +715,11 @@ pub enum ManagementAction {
         sources: u32,
         interval: u32,
     },
+    RtcTimezone {
+        device_id: String,
+        serial: Option<String>,
+        offset_minutes: Option<i32>,
+    },
     Settings,
     SetField {
         field: u32,
@@ -723,6 +728,7 @@ pub enum ManagementAction {
     SetPageOrder {
         order: Vec<u8>,
     },
+    PageOrder { order: Option<Vec<u8>> },
     ResetSettings,
     RecorderStatus,
     Power,
@@ -756,6 +762,8 @@ pub enum ManagementAction {
         row: u32,
         second_half: bool,
     },
+    PlantReadPage { device_id: String, serial: String, batch: u32, row: u32 },
+    StartPlantRecording { device_id: String, serial: String },
     Start,
 }
 
@@ -807,9 +815,25 @@ pub async fn manage_tinyspec(
             }
             Request::RtcConfigure { sources, interval }
         }
+        RtcTimezone {
+            device_id,
+            serial,
+            offset_minutes,
+        } => {
+            if state.connected_id.as_deref() != Some(&device_id) {
+                return Err("RTC target changed".into());
+            }
+            if offset_minutes.is_some()
+                && (serial.is_none() || state.connected_serial.as_deref() != serial.as_deref())
+            {
+                return Err("RTC target changed".into());
+            }
+            Request::RtcTimezone(offset_minutes)
+        }
         Settings => Request::ReadSettings,
         SetField { field, value } => Request::SetField(field, value),
         SetPageOrder { order } => Request::SetPageOrder(order),
+        PageOrder { order } => Request::PageOrder(order),
         ResetSettings => Request::ResetSettings,
         Power => Request::ReadPower,
         WifiProfiles => Request::ReadWifiProfiles,
@@ -836,6 +860,18 @@ pub async fn manage_tinyspec(
             row,
             second_half,
         },
+        PlantReadPage { device_id, serial, batch, row } => {
+            if state.connected_id.as_deref() != Some(&device_id) || state.connected_serial.as_deref() != Some(&serial) {
+                return Err("Connected device changed".into());
+            }
+            Request::ReadPlantRecorder { batch, row }
+        }
+        StartPlantRecording { device_id, serial } => {
+            if state.connected_id.as_deref() != Some(&device_id) || state.connected_serial.as_deref() != Some(&serial) {
+                return Err("Connected device changed".into());
+            }
+            Request::StartPlantRecorder
+        }
         Start => {
             state
                 .live

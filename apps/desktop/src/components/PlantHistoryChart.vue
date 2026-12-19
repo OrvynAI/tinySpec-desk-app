@@ -7,6 +7,7 @@ import type { PlantSample } from '../composables/usePlantRecording'
 const props = defineProps<{
   samples: PlantSample[]
   intervalMs: number
+  relativeTime?: boolean
 }>()
 
 const { copy, intlLocale, formatNumber } = useI18n()
@@ -34,7 +35,7 @@ const activeIndex = computed(() =>
 const active = computed(() => props.samples[activeIndex.value])
 
 const spansMultipleDays = computed(() => {
-  if (isSingleSample.value) return false
+  if (props.relativeTime || isSingleSample.value) return false
   return new Date(first.value).toDateString() !== new Date(last.value).toDateString()
 })
 
@@ -43,11 +44,19 @@ function xOf(at: number): number {
   return left + ((at - first.value) / duration.value) * plotWidth
 }
 
+function formatElapsed(at: number): string {
+  const seconds = Math.round(at / 1000)
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds % 3600 / 60)
+  return `+${hours}h ${minutes}m ${seconds % 60}s`
+}
+
 function formatFullTime(at: number): string {
-  return new Date(at).toLocaleString(intlLocale.value)
+  return props.relativeTime ? formatElapsed(at) : new Date(at).toLocaleString(intlLocale.value)
 }
 
 function formatAxisTime(at: number): string {
+  if (props.relativeTime) return formatElapsed(at)
   const date = new Date(at)
   if (spansMultipleDays.value) {
     return date.toLocaleString(intlLocale.value, {
@@ -274,7 +283,7 @@ function onRangeInput(event: Event) {
     <div v-if="active" class="history-inspector">
       <div class="history-scrubber">
         <label class="field-label scrubber-label" for="plant-history-slider">
-          {{ copy.plant.sampleTime }}
+          {{ relativeTime ? copy.plant.elapsedTime : copy.plant.sampleTime }}
         </label>
         <input
           id="plant-history-slider"
@@ -300,7 +309,7 @@ function onRangeInput(event: Event) {
 
       <dl class="history-telemetry">
         <div class="history-telemetry-cell">
-          <dt>{{ copy.plant.sampleTime }}</dt>
+          <dt>{{ relativeTime ? copy.plant.elapsedTime : copy.plant.sampleTime }}</dt>
           <dd class="mono">{{ formatFullTime(active.at) }}</dd>
         </div>
         <div class="history-telemetry-cell">

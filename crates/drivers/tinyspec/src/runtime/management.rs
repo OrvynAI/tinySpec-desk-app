@@ -83,6 +83,17 @@ fn validate_rtc(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
     Ok(data)
 }
 
+fn validate_rtc_timezone(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
+    if data.len() != 4 {
+        return Err(invalid("Invalid RTC timezone length"));
+    }
+    let offset = i32::from_le_bytes(data[..4].try_into().unwrap());
+    if !(-720..=840).contains(&offset) {
+        return Err(invalid("Invalid RTC timezone offset"));
+    }
+    Ok(data)
+}
+
 impl RuntimeSession {
     async fn rtc_status(&mut self, limit: Duration) -> Result<Vec<u8>, DeviceError> {
         validate_rtc(self.command(0x8c, &[0], limit).await?)
@@ -156,7 +167,8 @@ impl RuntimeSession {
                         | (u32::from(recorder) << 1)
                         | (u32::from(power) << 2)
                         | (u32::from(supports(&self.bitmap, 0x86)) << 3)
-                        | uv_flags,
+                        | uv_flags
+                        | (u32::from(supports(&self.bitmap, 0x8d)) << 6),
                     if settings { 7 } else { 0 },
                     u32::from(recorder),
                 ]))
@@ -179,6 +191,29 @@ impl RuntimeSession {
                 validate_rtc(self.command(0x8c, &args, limit).await?)
             }
             RtcSync { source, automatic } => self.rtc_sync(source, automatic, limit).await,
+            RtcTimezone(offset) => {
+                if !supports(&self.bitmap, 0x8c) {
+                    return if offset.is_none() {
+                        Ok(Vec::new())
+                    } else {
+                        Err(invalid("RTC unavailable"))
+                    };
+                }
+                if let Some(minutes) = offset {
+                    if !(-720..=840).contains(&minutes) {
+                        return Err(invalid("Invalid RTC timezone offset"));
+                    }
+                    let mut args = vec![3];
+                    args.extend(minutes.to_le_bytes());
+                    validate_rtc_timezone(self.command(0x8c, &args, limit).await?)
+                } else {
+                    let reply = self.link.query(0x8c, &[3], limit).await?;
+                    if matches!(reply.status, 4 | 5) {
+                        return Ok(Vec::new());
+                    }
+                    validate_rtc_timezone(checked(reply)?)
+                }
+            }
             ReadPower => {
                 let data = self.command(0x65, &[], limit).await?;
                 if data.len() != 20 {
@@ -196,6 +231,22 @@ impl RuntimeSession {
                 let index = if field < 8 { field + 1 } else { field + 11 } as usize;
                 settings[index] = value;
                 settings_ipc(&self.command(0x81, &encoded(settings), limit).await?)
+            }
+            PageOrder(order) => {
+                if !supports(&self.bitmap, 0x8d) {
+                    return Err(invalid("Full page order unavailable on this firmware"));
+                }
+                let valid_order = |ids: &[u8]| {
+                    ids.len() == 13 && (0..13).all(|id| ids.contains(&id))
+                };
+                if order.as_deref().is_some_and(|ids| !valid_order(ids)) {
+                    return Err(invalid("Invalid full page order"));
+                }
+                let reply = self.command(0x8d, order.as_deref().unwrap_or(&[]), limit).await?;
+                if !valid_order(&reply) {
+                    return Err(invalid("Invalid full page order response"));
+                }
+                Ok(reply)
             }
             SetPageOrder(order) => {
                 let mut settings = words(&self.command(0x67, &[], limit).await?, 25)?;
@@ -224,6 +275,33 @@ impl RuntimeSession {
                     &self.command(0x82, &args, limit).await?,
                     Some((batch, row, second_half)),
                 )
+            }
+            ReadPlantRecorder { batch, row } => {
+                if !self.bitmap.is_empty() && !supports(&self.bitmap, 0x82) {
+                    return Err(invalid("Recorder unavailable"));
+                }
+                let mut args = vec![5];
+                args.extend(encoded([batch, row]));
+                let data = self.command(0x82, &args, limit).await?;
+                if data.len() != 364 {
+                    return Err(invalid("Invalid Runtime PPFD recorder response"));
+                }
+                let header = words(&data[..76], 19)?;
+                if header[0] != 60
+                    || header[1] != 1
+                    || header[12] > 8
+                    || header[11] > 1
+                    || (header[12] > 0 && (header[16] != 60 || header[17] != 0))
+                {
+                    return Err(invalid("Invalid PPFD recorder page"));
+                }
+                Ok(data)
+            }
+            StartPlantRecorder => {
+                if !self.bitmap.is_empty() && !supports(&self.bitmap, 0x82) {
+                    return Err(invalid("Recorder unavailable"));
+                }
+                self.command(0x82, &[4], limit).await
             }
             PrepareRecorder => {
                 if !supports(&self.bitmap, 0x82) {
@@ -428,6 +506,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_page_order_uses_discovered_command_and_validates_permutations() {
+        struct OrderLink;
+        impl RuntimeTransport for OrderLink {
+            fn query<'a>(&'a mut self, command: u8, args: &'a [u8], _: Duration)
+                -> DeviceTask<'a, RuntimeReply> {
+                Box::pin(async move {
+                    assert_eq!(command, 0x8d);
+                    let data = if args.is_empty() { (0..13).collect() } else { args.to_vec() };
+                    Ok(RuntimeReply { status: 0, data })
+                })
+            }
+            fn capabilities(&self) -> &[Capability] { &[] }
+        }
+        let mut session = RuntimeSession {
+            identity: DeviceIdentity {
+                model: "TinySpec".into(), serial_number: None, firmware_version: None,
+                protocol_version: 1,
+            },
+            link: Box::new(OrderLink), capabilities: vec![], bitmap: vec![0; 32],
+        };
+        let limit = Duration::from_secs(1);
+        assert!(session.management(ManagementRequest::PageOrder(None), limit).await.is_err());
+        session.bitmap[0x8d / 8] |= 1 << (0x8d % 8);
+        let caps = session.management(ManagementRequest::Capabilities, limit).await.unwrap();
+        assert_ne!(words(&caps, 3).unwrap()[0] & 64, 0);
+        let default: Vec<u8> = (0..13).collect();
+        assert_eq!(session.management(ManagementRequest::PageOrder(None), limit).await.unwrap(), default);
+        let desired = vec![11, 10, 12, 9, 0, 3, 6, 1, 8, 2, 7, 5, 4];
+        assert_eq!(session.management(ManagementRequest::PageOrder(Some(desired.clone())), limit).await.unwrap(), desired);
+        assert!(session.management(ManagementRequest::PageOrder(Some(vec![0; 13])), limit).await.is_err());
+    }
+
+    #[tokio::test]
     async fn rtc_capabilities_config_and_due_sync() {
         use std::collections::VecDeque;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -579,6 +690,96 @@ mod tests {
         assert_eq!(&output[1..9], &[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(&output[9..15], &[19, 20, 21, 22, 23, 24]);
         assert_eq!(&output[15..], &[9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+    }
+
+    #[tokio::test]
+    async fn plant_recorder_preserves_wire_rows_and_dispatches_start() {
+        struct PlantLink {
+            empty_page: bool,
+        }
+        impl RuntimeTransport for PlantLink {
+            fn query<'a>(&'a mut self, command: u8, args: &'a [u8], _: Duration)
+                -> DeviceTask<'a, RuntimeReply> {
+                Box::pin(async move {
+                    assert_eq!(command, 0x82);
+                    let data = if args == [4] {
+                        Vec::new()
+                    } else if self.empty_page {
+                        assert_eq!(args, &[5, 0, 0, 0, 0, 0, 0, 0, 0]);
+                        let mut hdr = vec![0u32; 19];
+                        hdr[0] = 60;
+                        hdr[1] = 1;
+                        hdr[5] = 100;
+                        hdr[8] = 6000;
+                        hdr[11] = 1;
+                        let mut page = encoded(hdr);
+                        page.resize(364, 0);
+                        page
+                    } else {
+                        assert_eq!(args, &[5, 2, 0, 0, 0, 16, 0, 0, 0]);
+                        include_bytes!("../../../../../tests/fixtures/protocol/tinyspec-plant-recorder-v1.bin").to_vec()
+                    };
+                    Ok(RuntimeReply { status: 0, data })
+                })
+            }
+            fn capabilities(&self) -> &[Capability] { &[] }
+        }
+        let mut session = RuntimeSession {
+            identity: DeviceIdentity { model: "TinySpec".into(), serial_number: None, firmware_version: None, protocol_version: 1 },
+            link: Box::new(PlantLink { empty_page: false }), capabilities: vec![], bitmap: vec![0; 32],
+        };
+        let limit = Duration::from_secs(1);
+        assert!(session.management(ManagementRequest::ReadPlantRecorder { batch: 2, row: 16 }, limit).await.is_err());
+        assert!(session.management(ManagementRequest::StartPlantRecorder, limit).await.is_err());
+        session.bitmap[0x82 / 8] |= 1 << (0x82 % 8);
+        let data = session.management(ManagementRequest::ReadPlantRecorder { batch: 2, row: 16 }, limit).await.unwrap();
+        assert_eq!(data.len(), 364);
+        assert_eq!(words(&data[76..112], 9).unwrap()[2..4], [7, 1]);
+        assert!(session.management(ManagementRequest::StartPlantRecorder, limit).await.unwrap().is_empty());
+
+        let mut empty_session = RuntimeSession {
+            identity: DeviceIdentity { model: "TinySpec".into(), serial_number: None, firmware_version: None, protocol_version: 1 },
+            link: Box::new(PlantLink { empty_page: true }), capabilities: vec![], bitmap: session.bitmap.clone(),
+        };
+        let empty = empty_session.management(ManagementRequest::ReadPlantRecorder { batch: 0, row: 0 }, limit).await.unwrap();
+        assert_eq!(empty.len(), 364);
+        assert_eq!(words(&empty[..76], 19).unwrap()[12], 0);
+    }
+
+    #[tokio::test]
+    async fn rtc_timezone_reads_writes_validates_and_falls_back_on_status_4() {
+        use std::collections::VecDeque;
+        struct TzLink(VecDeque<RuntimeReply>);
+        impl RuntimeTransport for TzLink {
+            fn query<'a>(&'a mut self, command: u8, args: &'a [u8], _: Duration)
+                -> DeviceTask<'a, RuntimeReply> {
+                Box::pin(async move {
+                    assert_eq!(command, 0x8c);
+                    assert_eq!(args[0], 3);
+                    Ok(self.0.pop_front().expect("unexpected tz request"))
+                })
+            }
+            fn capabilities(&self) -> &[Capability] { &[] }
+        }
+        let mut session = RuntimeSession {
+            identity: DeviceIdentity { model: "TinySpec".into(), serial_number: None, firmware_version: None, protocol_version: 1 },
+            link: Box::new(TzLink(VecDeque::from([
+                RuntimeReply { status: 4, data: Vec::new() },
+                RuntimeReply { status: 0, data: 480i32.to_le_bytes().to_vec() },
+                RuntimeReply { status: 0, data: (-300i32).to_le_bytes().to_vec() },
+            ]))),
+            capabilities: vec![],
+            bitmap: vec![0; 32],
+        };
+        let limit = Duration::from_secs(1);
+        assert!(session.management(ManagementRequest::RtcTimezone(None), limit).await.unwrap().is_empty());
+        assert!(session.management(ManagementRequest::RtcTimezone(Some(480)), limit).await.is_err());
+        session.bitmap[0x8c / 8] |= 1 << (0x8c % 8);
+        assert!(session.management(ManagementRequest::RtcTimezone(None), limit).await.unwrap().is_empty());
+        assert_eq!(session.management(ManagementRequest::RtcTimezone(None), limit).await.unwrap(), 480i32.to_le_bytes());
+        assert_eq!(session.management(ManagementRequest::RtcTimezone(Some(-300)), limit).await.unwrap(), (-300i32).to_le_bytes());
+        assert!(session.management(ManagementRequest::RtcTimezone(Some(-721)), limit).await.is_err());
+        assert!(session.management(ManagementRequest::RtcTimezone(Some(841)), limit).await.is_err());
     }
 
     #[test]

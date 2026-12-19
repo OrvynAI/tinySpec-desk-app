@@ -95,3 +95,24 @@ Wi-Fi AP 硬件测试也可用 `TINYSPEC_TEST_ENDPOINT` 指向本地转发端口
 - 红外与闪光保留各自设备查询及旧固件兼容逻辑。设备设置及升级页不涉及标定光谱计算。
 
 此次完成前端 TypeScript/Vite 构建及 13 页面采样测试。已定位本地 Rust 工具链（见 AGENTS.md），按本次要求未继续执行新增快照回归测试及 Rust 工作区测试。三链路逐页与仪器屏幕数值的真机对照待验收。
+
+## Runtime 1.54（r56 / hello v150）：完整页面排序与 PPFD 低功耗自主记录
+
+依据固件工作树基线提交 `e064df8` 上的 Runtime r56 / API 1.54（`0x00010036`）/ hello v150 源码（`include/runtime_api.h`、`include/runtime_recorder.h`、`include/runtime_settings.h`、`runtime/main/recorder.c`、`runtime/main/runtime_main.c`、`runtime/main/settings_store.c` 与 `Docs/SDK_API.md`），适用机型 tinyspec-c3。
+
+### 完整页面排序（`0x8D`）
+
+- 公共命令 `0x8D` 通过 USB OIAP、BLE v3 与 Wi-Fi HTTP 共用，按 `0x66` 能力位图探测（管理能力标志位 6）。空参数读取全部 13 个页面 ID（0–12）；传入 13 字节完整排列写入并回读校验，保留页面可见性与启动页。
+- 不支持 `0x8D` 的旧固件保持原有 10 项设置协议及红外页偏好（`0x88` 类别 1），蓝光筛查（10）与闪光测量（11）标记为由固件控制位置。
+
+### PPFD 低功耗自主记录（`0x82` 操作 4 / 5）
+
+- 植物光页面先校验 Runtime Identity API 版本 `>= 0x00010036` 与 `0x82` 能力位，再通过只读 `0x82 [5, 0, 0]` 探测实际 PPFD 记录支持并显示仪器 Flash 已存记录数、容量与预计留存时长。
+- 启动低功耗记录发送 `0x82 [4]`（`RECORDER_PLANT_RUN`），仅在非 USB 连接且非 USB 供电时启用，执行前核对当前连接 ID 与设备序列号；仪器熄屏断无线并每 60 秒唤醒采样、按相邻有效样本梯形积分累计 64 位 DLI 并立即写入 Flash。
+- 读取仪器记录分页调用 `0x82 [5, batch, row]`（`RECORDER_PLANT_READ`），校验 364 字节固定响应头（`interval_s=60`、`flush_samples=1`、`gain_milli=0`）、游标推进、总条数一致性及 64 位 `dose_micro`（`dose_micro_lo` + `dose_micro_hi`），导入本地历史会话并在图表与明细表以会话经过时间（`+Hh Mm Ss`）展示，支持 CSV 导出（附带 `elapsed_ms` 与 `source=device`）。
+- 协议夹具 `tests/fixtures/protocol/tinyspec-plant-recorder-v1.bin` 为基于 Runtime r56 / API 1.54 `RuntimeRecorderResponse` + `RuntimePlantRecord`（364 字节）构建的 Rust/TypeScript 共用合成样本，覆盖 64 位 `dose_micro` 超过 `2^32` 场景（`dose_micro_lo=7`、`dose_micro_hi=1` → `4294.967303 mol/m²`）。
+
+### 验证状态
+
+- 已实现并通过主机测试：Rust 全工作区单元测试、前端生产构建（`vue-tsc` + `vite build`）、13 页面采样测试、RTC 测试与 PPFD 记录协议/导入/持久化/CSV 测试。
+- 待真机验收：由于固件 r56 / hello v150 尚未烧录至实板，USB/BLE/Wi-Fi 三链路下的 `0x8D` 排序持久化、`0x82` PPFD 启动/低功耗采集/断电后读取及电池供电限制校验待实机验证。

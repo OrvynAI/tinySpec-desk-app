@@ -5,6 +5,7 @@ import {
   isDesktopRuntime,
   readDevicePower,
   decodeRtcStatus,
+  decodeRtcTimezone,
   type RtcStatus,
   type ManagementAction,
   readFlickerWaveform,
@@ -126,10 +127,21 @@ const powerState = ref<'loading' | 'unsupported' | 'error' | 'ready'>('loading')
 let powerSupported: boolean | undefined
 let nextPowerRead = 0
 const rtc = ref<RtcStatus | null | undefined>()
+const rtcTimezone = ref<number | null | undefined>()
 const rtcError = ref('')
 const rtcBusy = ref(false)
 let nextRtcRead = 0
 let rtcOperation = 0
+
+async function loadRtcTimezone(generation: number) {
+  if (!connected.value || rtcTimezone.value !== undefined) return
+  try {
+    const tz = decodeRtcTimezone(await requestManagement({ action: 'rtcTimezone', deviceId: lastConnectedId.value }))
+    if (generation === pollingGeneration) rtcTimezone.value = tz
+  } catch {
+    if (generation === pollingGeneration) rtcTimezone.value = null
+  }
+}
 
 async function operateRtc(action: ManagementAction) {
   if (!connected.value || rtcBusy.value) return
@@ -140,6 +152,29 @@ async function operateRtc(action: ManagementAction) {
   try {
     const status = decodeRtcStatus(await requestManagement(action))
     if (generation === pollingGeneration) rtc.value = status
+  } catch (cause) {
+    if (generation === pollingGeneration) rtcError.value = String(cause)
+  } finally {
+    if (operation === rtcOperation) rtcBusy.value = false
+  }
+}
+
+async function setRtcTimezone(offsetMinutes: number) {
+  if (!connected.value || rtcBusy.value) return
+  const generation = pollingGeneration
+  const operation = ++rtcOperation
+  rtcBusy.value = true
+  rtcError.value = ''
+  try {
+    const saved = decodeRtcTimezone(
+      await requestManagement({
+        action: 'rtcTimezone',
+        deviceId: lastConnectedId.value,
+        serial: instrument.value?.serialNumber ?? '',
+        offsetMinutes,
+      }),
+    )
+    if (generation === pollingGeneration) rtcTimezone.value = saved
   } catch (cause) {
     if (generation === pollingGeneration) rtcError.value = String(cause)
   } finally {
@@ -160,7 +195,12 @@ async function pollRtc() {
   nextRtcRead = performance.now() + 10000
   if (rtc.value === undefined) {
     await operateRtc({ action: 'rtcStatus', deviceId: lastConnectedId.value })
-    if (rtc.value) nextRtcRead = 0
+    if (rtc.value) {
+      nextRtcRead = 0
+      await loadRtcTimezone(pollingGeneration)
+    } else if (rtc.value === null) {
+      rtcTimezone.value = null
+    }
   } else {
     await operateRtc({ action: 'rtcSync', deviceId: lastConnectedId.value, serial: instrument.value?.serialNumber ?? '', automatic: true })
   }
@@ -279,6 +319,7 @@ function stopPolling() {
   rtcOperation++
   rtcBusy.value = false
   rtc.value = undefined
+  rtcTimezone.value = undefined
   rtcError.value = ''
   nextWifiActivity = 0
   spectrum.value = undefined
@@ -699,10 +740,12 @@ export function useInstrument() {
     power,
     powerState,
     rtc,
+    rtcTimezone,
     rtcBusy,
     rtcError,
     syncRtc,
     configureRtc,
+    setRtcTimezone,
     spectrum,
     heldFrame,
     visibleFrame,

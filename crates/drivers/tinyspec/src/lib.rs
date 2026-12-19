@@ -198,10 +198,15 @@ impl DeviceSession for Session {
                     packet[3] = if second_half { 4 } else { 0 };
                     (6, Some((batch, row)))
                 }
+                ReadPlantRecorder { .. } | StartPlantRecorder => {
+                    return Err(invalid("PPFD recorder requires Runtime 1.54"))
+                }
                 PrepareRecorder => (7, None),
                 StartRecorder => (8, None),
-                RtcStatus => return Ok(Vec::new()),
-                RtcSync { .. } | RtcConfigure { .. } => return Err(invalid("RTC unavailable")),
+                RtcStatus | RtcTimezone(None) => return Ok(Vec::new()),
+                RtcSync { .. } | RtcConfigure { .. } | RtcTimezone(Some(_)) => {
+                    return Err(invalid("RTC unavailable"))
+                }
                 ReadWifiProfiles
                 | ReadWifiStatus
                 | WifiScan(_)
@@ -214,7 +219,7 @@ impl DeviceSession for Session {
                 FlashControl { .. } => {
                     return Err(invalid("Flash measurement requires Runtime public commands"))
                 }
-                DisplayPreference { .. } | FlashPagePreference(_) => {
+                DisplayPreference { .. } | FlashPagePreference(_) | PageOrder(_) => {
                     return Err(invalid("Display preferences require Runtime public commands"))
                 }
             };

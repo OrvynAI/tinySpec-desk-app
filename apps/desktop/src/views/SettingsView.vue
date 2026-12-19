@@ -79,6 +79,7 @@ const idleTimeout = ref(60)
 const startupPage = computed(() => fieldValue(5) ?? 8)
 const holdWindow = ref(400)
 const pageOrder = ref<number[]>([])
+const fullPageOrder = ref(false)
 const hiddenMask = ref(0)
 const irPreference = ref<number | null>(null)
 const spectrumPeak = ref<number | null>(null)
@@ -112,13 +113,20 @@ const startupOptions = computed(() => {
   if (startupPage.value === 6) ids.push(6)
   return [8, ...ids]
 })
-const orderValid = computed(() => pageOrder.value.length === pageCount.value + Number(irPreference.value !== null))
-const uvUnavailable = computed(() => (runtimeFlags.value & 48) === 32)
-const orderRows = computed(() =>
-  pageOrder.value
-    .map((id, index) => ({ id, index }))
-    .filter(({ id }) => id !== 6 && !(id === 4 && uvUnavailable.value) && visibilityState(id) !== true),
-)
+const orderValid = computed(() => pageOrder.value.length === (fullPageOrder.value ? 13 : pageCount.value + Number(irPreference.value !== null)))
+const uvProbeNoResponse = computed(() => (runtimeFlags.value & 48) === 32)
+const orderRows = computed(() => {
+  const rows = pageOrder.value.map((id, index) => ({ id, index }))
+  const glassIndex = rows.findIndex(({ id }) => id === 9)
+  if (!fullPageOrder.value && glassIndex !== -1) {
+    // The legacy page-order protocol omits these firmware-positioned screens.
+    rows.splice(glassIndex + 1, 0,
+      ...[10, 11].filter(id => visibilityState(id) === false).map(id => ({ id, index: -1 })),
+    )
+  }
+  return rows.filter(({ id }) => id !== 6 && visibilityState(id) !== true)
+})
+const movableOrderRows = computed(() => orderRows.value.filter(({ index }) => index >= 0))
 
 function fieldValue(field: number): number | null {
   const val = settings.value?.[field + 1]
@@ -182,6 +190,17 @@ async function loadSettingsData(active: () => boolean) {
   if (!active()) return
   settings.value = words
   syncDrafts(words)
+  fullPageOrder.value = false
+  if (!(runtimeFlags.value & 64)) return
+  pageOrder.value = []
+  const reply = await requestManagement({ action: 'pageOrder' })
+  if (!active()) return
+  const order = Array.from({ length: reply.byteLength }, (_, index) => reply.getUint8(index))
+  if (order.length !== 13 || new Set(order).size !== 13 || order.some(id => id >= 13)) {
+    throw new Error(copy.value.settings.readbackMismatch)
+  }
+  pageOrder.value = order
+  fullPageOrder.value = true
 }
 
 async function loadRecorderData(active: () => boolean) {
@@ -275,7 +294,6 @@ function toggleHiddenBit(pageId: number) {
 }
 
 function visibilityState(id: number): boolean | null {
-  if (id === 4 && uvUnavailable.value) return null
   if (id === 10) return bluePageHidden.value
   if (id === 11 && flashPage.value !== null) return !flashPage.value
   if (id === 1 || id === 2) {
@@ -335,9 +353,11 @@ function toggleSpectrumPeak() {
   })
 }
 
-function movePage(row: number, delta: -1 | 1) {
-  const from = orderRows.value[row]?.index
-  const to = orderRows.value[row + delta]?.index
+function movePage(pageId: number, delta: -1 | 1) {
+  const row = movableOrderRows.value.findIndex(({ id }) => id === pageId)
+  if (row === -1) return
+  const from = movableOrderRows.value[row]?.index
+  const to = movableOrderRows.value[row + delta]?.index
   if (from === undefined || to === undefined) return
   const next = [...pageOrder.value]
   ;[next[from], next[to]] = [next[to], next[from]]
@@ -350,11 +370,15 @@ function savePageOrder() {
   const order = desired.filter(id => id !== 12)
   void runOp(async active => {
     try {
-      await requestManagement({ action: 'setPageOrder', order })
-      if (!active()) return
-      if (irPreference.value !== null) {
-        const next = desired.indexOf(12) * 2 + (irPreference.value & 1)
-        if (next !== irPreference.value) await writeDisplayPreference(1, next)
+      if (fullPageOrder.value) {
+        await requestManagement({ action: 'pageOrder', order: desired })
+      } else {
+        await requestManagement({ action: 'setPageOrder', order })
+        if (!active()) return
+        if (irPreference.value !== null) {
+          const next = desired.indexOf(12) * 2 + (irPreference.value & 1)
+          if (next !== irPreference.value) await writeDisplayPreference(1, next)
+        }
       }
     } finally {
       if (active()) {
@@ -363,7 +387,7 @@ function savePageOrder() {
       }
     }
     if (!active()) return
-    if (desired.some((id, index) => pageOrder.value[index] !== id)) throw new Error(copy.value.settings.readbackMismatch)
+    if (desired.length !== pageOrder.value.length || desired.some((id, index) => pageOrder.value[index] !== id)) throw new Error(copy.value.settings.readbackMismatch)
     toast.success(copy.value.settings.savedVerified)
   })
 }
@@ -597,6 +621,7 @@ watch(connected, (isConn) => {
   if (!isConn) {
     supported.value = 0
     settings.value = null
+    fullPageOrder.value = false
     irPreference.value = null
     spectrumPeak.value = null
     flashPage.value = null
@@ -998,10 +1023,11 @@ onActivated(() => {
                     :aria-pressed="visibilityState(id) ?? undefined"
                     @click="togglePageVisibility(id)"
                   >
-                    <span>{{ id }}. {{ copy.instrumentPages[id] }}</span>
+                    <span>{{ id === 3 ? copy.settings.connectionPage : copy.instrumentPages[id] }}</span>
                     <small>{{ visibilityState(id) === null ? copy.settings.pageManagedByFirmware : visibilityState(id) ? copy.settings.hidden : copy.settings.visible }}</small>
                   </button>
                 </div>
+                <p v-if="uvProbeNoResponse" class="muted">{{ copy.settings.uvProbeNoResponse }}</p>
               </div>
 
               <!-- Reorderable Page Order List -->
@@ -1011,26 +1037,26 @@ onActivated(() => {
                   <span>{{ copy.settings.fields.pageOrder.desc }}</span>
                 </div>
                 <ol class="order-list">
-                  <li v-for="({ id: pageId }, idx) in orderRows" :key="pageId" class="order-item">
+                  <li v-for="({ id: pageId, index }, idx) in orderRows" :key="pageId" class="order-item">
                     <span class="order-pos mono">{{ idx + 1 }}</span>
                     <span class="order-name">
-                      {{ copy.instrumentPages[pageId] ?? `Page ${pageId}` }}
-                      <small class="mono">#{{ pageId }}</small>
+                      {{ pageId === 3 ? copy.settings.connectionPage : copy.instrumentPages[pageId] }}
                     </span>
-                    <div class="order-btns">
+                    <small v-if="index === -1" class="order-fixed">{{ copy.settings.pageManagedByFirmware }}</small>
+                    <div v-else class="order-btns">
                       <button
                         type="button"
                         class="btn btn-xs btn-ghost"
-                        :disabled="busy || idx === 0"
+                        :disabled="busy || pageId === movableOrderRows[0]?.id"
                         :aria-label="copy.settings.moveUp"
-                        @click="movePage(idx, -1)"
+                        @click="movePage(pageId, -1)"
                       ><ArrowUp :size="13" /></button>
                       <button
                         type="button"
                         class="btn btn-xs btn-ghost"
-                        :disabled="busy || idx === orderRows.length - 1"
+                        :disabled="busy || pageId === movableOrderRows[movableOrderRows.length - 1]?.id"
                         :aria-label="copy.settings.moveDown"
-                        @click="movePage(idx, 1)"
+                        @click="movePage(pageId, 1)"
                       ><ArrowDown :size="13" /></button>
                     </div>
                   </li>
@@ -1457,12 +1483,9 @@ onActivated(() => {
   flex: 1;
   font-size: 13px;
   font-weight: 560;
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
 }
 
-.order-name small {
+.order-fixed {
   font-size: 11px;
   color: var(--text-muted);
 }

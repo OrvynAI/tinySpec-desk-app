@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import { downloadTextFile, type PlantCacheData } from '../services/desktop'
+import type { DevicePlantSample } from '../services/plantRecorder'
 
 const storagePrefix = 'tinyspec.plant-recording.v1.'
 const sampleLimit = 10000
@@ -19,6 +20,8 @@ export interface PlantSession {
   startedAt: number
   intervalMs: number
   deviceId: string
+  source?: 'device'
+  deviceSessionId?: number
   samples: PlantSample[]
 }
 
@@ -47,7 +50,7 @@ export function usePlantRecording() {
         storageError.value = true
       }
     }
-    sessions.value.sort((a, b) => b.startedAt - a.startedAt)
+    sessions.value.sort((a, b) => (b.startedAt - a.startedAt) || ((b.deviceSessionId ?? 0) - (a.deviceSessionId ?? 0)))
     selectedId.value = sessions.value[0]?.id ?? ''
   } catch {
     storageError.value = true
@@ -129,14 +132,69 @@ export function usePlantRecording() {
     }
   }
 
+  function importDeviceSessions(deviceId: string, records: Map<number, DevicePlantSample[]>) {
+    let newestId = ''
+    let lastStamp = 0
+    for (const [deviceSessionId, rows] of records) {
+      if (!rows.length) continue
+      // Repeated downloads of a retained session merge overlapping rows. A
+      // reused session number after firmware installation must not overwrite
+      // an earlier local recording, so require matching data at an overlap.
+      const incoming = new Map(rows.map(row => [row.elapsedMs, row]))
+      const existing = sessions.value.find(session => {
+        if (session.source !== 'device' || session.deviceId !== deviceId || session.deviceSessionId !== deviceSessionId) return false
+        let overlap = false
+        for (const sample of session.samples) {
+          const row = incoming.get(sample.at)
+          if (!row) continue
+          if (sample.timestampMs !== row.timestampMs || sample.ppfd !== row.ppfd || sample.dose !== row.dose ||
+            sample.modelId !== row.modelId || sample.calibrationId !== row.calibrationId) return false
+          overlap = true
+        }
+        return overlap
+      })
+      const byElapsed = new Map((existing?.samples ?? []).map(sample => [sample.at, sample]))
+      for (const row of rows) {
+        byElapsed.set(row.elapsedMs, {
+          at: row.elapsedMs, timestampMs: row.timestampMs, ppfd: row.ppfd, dose: row.dose,
+          modelId: row.modelId, calibrationId: row.calibrationId,
+        })
+      }
+      const samples = [...byElapsed.values()].sort((a, b) => a.at - b.at)
+      samples.forEach((sample, index) => {
+        const previous = samples[index - 1]
+        sample.gapBefore = !previous || ((sample.timestampMs - previous.timestampMs) >>> 0) !== 60000 ||
+          sample.modelId !== previous.modelId || sample.calibrationId !== previous.calibrationId
+      })
+      const startedAt = existing?.startedAt ?? Math.max(Date.now(), lastStamp + 1)
+      lastStamp = Math.max(lastStamp, startedAt)
+      const session: PlantSession = {
+        id: existing?.id ?? `${startedAt}-${globalThis.crypto.randomUUID()}`,
+        startedAt, intervalMs: 60000,
+        deviceId, source: 'device', deviceSessionId, samples,
+      }
+      try {
+        localStorage.setItem(storagePrefix + session.id, JSON.stringify(session))
+      } catch {
+        storageError.value = true
+        // The retrieved rows remain available for viewing and CSV export.
+      }
+      sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)]
+      newestId = session.id
+    }
+    if (newestId) selectedId.value = newestId
+  }
+
   function exportSelected(): boolean {
     if (!selected.value?.samples.length) return false
     const rows = selected.value.samples.map(sample =>
-      [new Date(sample.at).toISOString(), sample.timestampMs, sample.ppfd, sample.dose, sample.modelId, sample.calibrationId].join(','),
+      [selected.value?.source === 'device' ? '' : new Date(sample.at).toISOString(),
+        sample.timestampMs, sample.ppfd, sample.dose, sample.modelId, sample.calibrationId,
+        selected.value?.source === 'device' ? sample.at : '', selected.value?.source === 'device' ? 'device' : 'studio'].join(','),
     )
     downloadTextFile(
       `tinyspec-ppfd-${selected.value.id}.csv`,
-      ['captured_at,device_timestamp_ms,ppfd_umol_m2_s,accumulated_dli_mol_m2,model_id,calibration_id', ...rows].join('\n'),
+      ['captured_at,device_timestamp_ms,ppfd_umol_m2_s,accumulated_dli_mol_m2,model_id,calibration_id,elapsed_ms,source', ...rows].join('\n'),
       'text/csv;charset=utf-8',
     )
     return true
@@ -172,5 +230,6 @@ export function usePlantRecording() {
     gap,
     accept,
     exportSelected,
+    importDeviceSessions,
   }
 }

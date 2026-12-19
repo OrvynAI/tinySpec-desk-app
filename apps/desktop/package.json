@@ -7,7 +7,10 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
+    "test": "node tests/page-sampling.test.cjs && node tests/rtc-sync.test.cjs && node tests/plant-recorder.test.cjs",
     "test:sampling": "node tests/page-sampling.test.cjs",
+    "test:rtc": "node tests/rtc-sync.test.cjs",
+    "test:plant": "node tests/plant-recorder.test.cjs",
     "tauri": "tauri"
   },
   "dependencies": {

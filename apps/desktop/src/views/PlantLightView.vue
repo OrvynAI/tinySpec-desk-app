@@ -23,12 +23,13 @@ import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
 import { usePlantRecording, type PlantSession } from '../composables/usePlantRecording'
 import { useToast } from '../composables/useToast'
-import { decodePlantCache, queryDeviceRaw, type PlantCacheData } from '../services/desktop'
+import { decodePlantCache, queryDeviceRaw, requestManagement, type PlantCacheData } from '../services/desktop'
+import { readDevicePlantSessions, readDevicePlantStatus, type PlantRecorderStatus } from '../services/plantRecorder'
 
 const { theme } = useAppearance()
 const { copy, intlLocale, formatNumber, formatFixed } = useI18n()
 const toast = useToast()
-const { connected, lastConnectedId, syncingPage, ensureBackgroundSampling } = useInstrument()
+const { connected, lastConnectedId, instrument, power, syncingPage, ensureBackgroundSampling } = useInstrument()
 
 const {
   sessions,
@@ -43,6 +44,7 @@ const {
   gap,
   accept,
   exportSelected,
+  importDeviceSessions,
   deleteSelected,
   canDelete,
 } = usePlantRecording()
@@ -53,6 +55,109 @@ const pageSize = 50
 const recordTableOpen = ref(false)
 const spectrumTableOpen = ref(false)
 const confirmDeleteOpen = ref(false)
+const confirmDeviceStartOpen = ref(false)
+const deviceBusy = ref(false)
+const deviceSupported = ref<boolean | null>(null)
+const devicePlantStatus = ref<PlantRecorderStatus | null>(null)
+const deviceAccepted = ref(false)
+const deviceRecordError = ref('')
+let deviceOperation = 0
+let probeOperation = 0
+
+const deviceUsbBlocked = computed(() =>
+  Boolean(power.value?.usb || instrument.value?.transport === 'USB'),
+)
+
+async function probeDeviceRecorder() {
+  const probeTicket = ++probeOperation
+  deviceSupported.value = null
+  devicePlantStatus.value = null
+  const id = lastConnectedId.value
+  const serial = instrument.value?.serialNumber
+  if (!connected.value || !serial) return
+  const stillCurrent = () =>
+    probeTicket === probeOperation && isActive && connected.value && id === lastConnectedId.value && instrument.value?.serialNumber === serial
+  try {
+    const [identity, caps] = await Promise.all([
+      queryDeviceRaw('identity'),
+      requestManagement({ action: 'capabilities' }),
+    ])
+    if (!stillCurrent()) return
+    const hasApi = identity.byteLength === 44 && identity.getUint32(36, true) >= 0x10036
+    const hasRecorder = caps.byteLength >= 4 && Boolean(caps.getUint32(0, true) & 2)
+    if (!hasApi || !hasRecorder) {
+      deviceSupported.value = false
+      return
+    }
+    try {
+      const status = await readDevicePlantStatus(id, serial)
+      if (!stillCurrent()) return
+      deviceSupported.value = true
+      devicePlantStatus.value = status
+    } catch (cause) {
+      if (!stillCurrent()) return
+      const msg = String(cause)
+      if (msg.includes('rejected (4)') || msg.includes('rejected (5)') || msg.includes('unavailable')) {
+        deviceSupported.value = false
+      } else {
+        deviceSupported.value = true
+      }
+    }
+  } catch {
+    if (stillCurrent()) deviceSupported.value = false
+  }
+}
+
+async function readDeviceHistory() {
+  if (!connected.value || deviceSupported.value !== true || deviceBusy.value || recording.value) return
+  const ticket = ++deviceOperation
+  const id = lastConnectedId.value
+  const identity = instrument.value?.serialNumber
+  if (!identity) return
+  const active = () => ticket === deviceOperation && connected.value && lastConnectedId.value === id && instrument.value?.serialNumber === identity
+  deviceBusy.value = true
+  deviceRecordError.value = ''
+  try {
+    const records = await readDevicePlantSessions(id, identity, active, (status) => {
+      if (active()) devicePlantStatus.value = status
+    })
+    if (records && active()) {
+      deviceAccepted.value = false
+      if (records.size > 0) {
+        importDeviceSessions(identity, records)
+        toast.success(copy.value.plant.deviceImported(records.size))
+      } else {
+        toast.info(copy.value.plant.deviceNoRecords)
+      }
+    }
+  } catch (cause) {
+    if (active()) deviceRecordError.value = String(cause)
+  } finally {
+    if (ticket === deviceOperation) deviceBusy.value = false
+  }
+}
+
+async function startDeviceRecording() {
+  confirmDeviceStartOpen.value = false
+  if (!connected.value || deviceSupported.value !== true || deviceBusy.value || recording.value || deviceUsbBlocked.value) return
+  const ticket = ++deviceOperation
+  const id = lastConnectedId.value
+  deviceBusy.value = true
+  deviceRecordError.value = ''
+  try {
+    const serial = instrument.value?.serialNumber
+    if (!serial) return
+    await requestManagement({ action: 'startPlantRecording', deviceId: id, serial })
+    if (ticket === deviceOperation) {
+      deviceAccepted.value = true
+      toast.success(copy.value.plant.deviceAccepted)
+    }
+  } catch (cause) {
+    if (ticket === deviceOperation) deviceRecordError.value = String(cause)
+  } finally {
+    if (ticket === deviceOperation) deviceBusy.value = false
+  }
+}
 
 const totalSamples = computed(() => selected.value?.samples.length ?? 0)
 const pageCount = computed(() => Math.ceil(totalSamples.value / pageSize))
@@ -70,7 +175,7 @@ const sessionSummary = computed(() => {
   for (const sample of samples) {
     if (sample.ppfd > peakPpfd) peakPpfd = sample.ppfd
   }
-  const durationMs = Math.max(0, samples[samples.length - 1].at - samples[0].at)
+  const durationMs = selected.value?.source === 'device' ? samples[samples.length - 1].at : Math.max(0, samples[samples.length - 1].at - samples[0].at)
   return {
     dose: samples[samples.length - 1].dose,
     peakPpfd,
@@ -90,9 +195,18 @@ watch(pageCount, (count) => {
 })
 
 function formatSessionOption(session: PlantSession): string {
+  if (session.source === 'device') return `${copy.value.plant.deviceSession} #${session.deviceSessionId} · ${copy.value.plant.sampleCount(session.samples.length)}`
   const started = new Date(session.startedAt).toLocaleString(intlLocale.value)
   const intervalSec = Math.round(session.intervalMs / 1000)
   return `${started} · ${intervalSec} s · ${copy.value.plant.sampleCount(session.samples.length)}`
+}
+
+function formatElapsed(ms: number): string {
+  const totalSec = Math.round(ms / 1000)
+  const hours = Math.floor(totalSec / 3600)
+  const minutes = Math.floor((totalSec % 3600) / 60)
+  const seconds = totalSec % 60
+  return `+${hours}h ${minutes}m ${seconds}s`
 }
 
 function formatDuration(ms: number): string {
@@ -134,7 +248,7 @@ const hasBands = computed(() =>
 )
 
 async function fetchPlant(silent = false) {
-  if (!isActive || !connected.value || inFlight) return
+  if (!isActive || !connected.value || inFlight || deviceBusy.value || deviceAccepted.value) return
   const ticket = ++requestSeq
   inFlight = true
   if (!silent) {
@@ -189,7 +303,16 @@ function stopPolling() {
 }
 
 watch(lastConnectedId, (id, previous) => {
-  if (id !== previous) stop()
+  if (id !== previous) {
+    stop()
+    deviceOperation++
+    probeOperation++
+    deviceBusy.value = false
+    deviceAccepted.value = false
+    deviceSupported.value = null
+    devicePlantStatus.value = null
+    deviceRecordError.value = ''
+  }
 })
 
 watch(connected, (isConn) => {
@@ -197,22 +320,33 @@ watch(connected, (isConn) => {
   inFlight = false
   loading.value = false
   if (!isConn) {
+    deviceOperation++
+    probeOperation++
+    deviceBusy.value = false
+    deviceSupported.value = null
+    devicePlantStatus.value = null
+    deviceRecordError.value = ''
     gap()
     stopPolling()
     plant.value = null
     error.value = ''
   } else {
+    deviceAccepted.value = false
+    deviceRecordError.value = ''
+    if (isActive) void probeDeviceRecorder()
     startPolling()
   }
 })
 
 onActivated(() => {
   isActive = true
+  void probeDeviceRecorder()
   startPolling()
 })
 
 onDeactivated(() => {
   isActive = false
+  probeOperation++
   if (recording.value) {
     stop()
     toast.info(copy.value.plant.stoppedOnLeave)
@@ -246,7 +380,7 @@ onUnmounted(() => {
           v-if="connected"
           type="button"
           class="btn btn-primary"
-          :disabled="loading"
+          :disabled="loading || deviceBusy || deviceAccepted"
           @click="fetchPlant(false)"
         >
           <RefreshCw :size="14" :class="{ spin: loading }" aria-hidden="true" />
@@ -428,7 +562,37 @@ onUnmounted(() => {
       </section>
     </template>
 
-    <!-- PPFD Continuous Recording & Offline History -->
+    <section class="panel">
+      <header class="panel-header">
+        <div class="panel-title-group">
+          <h2 class="panel-title">{{ copy.plant.deviceRecordTitle }}</h2>
+          <p class="panel-subtitle">{{ copy.plant.deviceRecordHint }}</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" class="btn" :disabled="!connected || deviceSupported !== true || recording || deviceBusy || deviceAccepted" @click="readDeviceHistory">
+            <Download :size="14" aria-hidden="true" />{{ copy.plant.deviceRead }}
+          </button>
+          <button type="button" class="btn btn-primary" :disabled="!connected || deviceSupported !== true || recording || deviceBusy || deviceAccepted || deviceUsbBlocked" @click="confirmDeviceStartOpen = true">
+            <Play :size="14" aria-hidden="true" />{{ copy.plant.deviceStart }}
+          </button>
+        </div>
+      </header>
+      <div class="panel-body">
+        <div v-if="deviceAccepted" class="banner banner-info" role="status">{{ copy.plant.deviceAccepted }}</div>
+        <div v-else-if="deviceBusy" class="banner banner-info" role="status">{{ copy.plant.reading }}</div>
+        <div v-else-if="deviceRecordError" class="banner banner-warning" role="alert">{{ deviceRecordError }}</div>
+        <template v-else>
+          <p v-if="deviceSupported === true && devicePlantStatus" class="panel-subtitle mono">
+            {{ copy.plant.deviceStorageStatus(devicePlantStatus.records, devicePlantStatus.capacity, devicePlantStatus.retentionSeconds) }}
+          </p>
+          <p class="panel-subtitle">
+            {{ deviceSupported === false ? copy.plant.deviceUnsupported : deviceSupported === true && deviceUsbBlocked ? copy.plant.deviceUsbBlocked : copy.plant.deviceRequirement }}
+          </p>
+        </template>
+      </div>
+    </section>
+
+    <!-- PPFD Studio recording and saved history -->
     <section class="panel">
       <header class="panel-header">
         <div class="panel-title-group">
@@ -455,7 +619,7 @@ onUnmounted(() => {
             v-else
             type="button"
             class="btn btn-primary"
-            :disabled="!connected || plant?.ppfd == null"
+            :disabled="!connected || plant?.ppfd == null || deviceBusy || deviceAccepted"
             @click="start(lastConnectedId, plant?.timestampMs)"
           >
             <Play :size="14" aria-hidden="true" />
@@ -555,6 +719,7 @@ onUnmounted(() => {
             :key="selected.id"
             :samples="selected.samples"
             :interval-ms="selected.intervalMs"
+            :relative-time="selected.source === 'device'"
           />
         </template>
       </div>
@@ -576,7 +741,7 @@ onUnmounted(() => {
               <thead>
                 <tr>
                   <th scope="col">{{ copy.plant.sampleIndex }}</th>
-                  <th scope="col" class="time-cell">{{ copy.plant.sampleTime }}</th>
+                  <th scope="col" class="time-cell">{{ selected?.source === 'device' ? copy.plant.elapsedTime : copy.plant.sampleTime }}</th>
                   <th scope="col">PPFD (µmol/m²/s)</th>
                   <th scope="col">{{ copy.plant.accumulated }} (mol/m²)</th>
                 </tr>
@@ -584,7 +749,7 @@ onUnmounted(() => {
               <tbody>
                 <tr v-for="(row, index) in rows" :key="`${safePage * pageSize + index}-${row.at}`">
                   <td>{{ safePage * pageSize + index + 1 }}</td>
-                  <td class="time-cell">{{ new Date(row.at).toLocaleString(intlLocale) }}</td>
+                  <td class="time-cell">{{ selected?.source === 'device' ? formatElapsed(row.at) : new Date(row.at).toLocaleString(intlLocale) }}</td>
                   <td>{{ formatNumber(row.ppfd, 2) }}</td>
                   <td>{{ formatNumber(row.dose, 6) }}</td>
                 </tr>
@@ -616,6 +781,14 @@ onUnmounted(() => {
       </details>
     </section>
 
+    <ConfirmDialog
+      :open="confirmDeviceStartOpen"
+      :title="copy.plant.deviceStart"
+      :body="copy.plant.deviceConfirm"
+      :confirm-label="copy.plant.deviceStart"
+      @cancel="confirmDeviceStartOpen = false"
+      @confirm="startDeviceRecording"
+    />
     <ConfirmDialog
       :open="confirmDeleteOpen"
       :title="copy.plant.confirmDeleteTitle"

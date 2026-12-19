@@ -17,11 +17,22 @@ function load(file, modules) {
   return mod.exports
 }
 
-const { decodeRtcStatus, RTC_SOURCE } = load('services/desktop.ts', {
+const { decodeRtcStatus, decodeRtcTimezone, RTC_SOURCE } = load('services/desktop.ts', {
   '@tauri-apps/api/core': {}, '@tauri-apps/api/event': {},
 })
 assert.equal(RTC_SOURCE.BOOT_NTP, 16)
 assert.equal(RTC_SOURCE.APP_BOOT_SCREEN, 32)
+function tzReply(minutes) {
+  const view = new DataView(new ArrayBuffer(4))
+  view.setInt32(0, minutes, true)
+  return view
+}
+assert.equal(decodeRtcTimezone(new DataView(new ArrayBuffer(0))), null)
+assert.equal(decodeRtcTimezone(tzReply(480)), 480)
+assert.equal(decodeRtcTimezone(tzReply(-720)), -720)
+assert.throws(() => decodeRtcTimezone(tzReply(-721)))
+assert.throws(() => decodeRtcTimezone(tzReply(841)))
+assert.throws(() => decodeRtcTimezone(new DataView(new ArrayBuffer(3))))
 const reference = 1800000000000
 function status(valid, sources = 7, interval = 3600) {
   const view = new DataView(new ArrayBuffer(56))
@@ -57,6 +68,7 @@ Object.defineProperty(global, 'performance', { configurable: true, value: { now:
 const calls = []
 let oldFirmware = false
 let deviceStatus = status(false)
+let deviceTimezone = 480
 const { useInstrument } = load('composables/useInstrument.ts', {
   vue,
   '../services/desktop': {
@@ -73,11 +85,16 @@ const { useInstrument } = load('composables/useInstrument.ts', {
       if (!action.action.startsWith('rtc')) return new DataView(new ArrayBuffer(12))
       calls.push(action)
       if (oldFirmware) return new DataView(new ArrayBuffer(0))
+      if (action.action === 'rtcTimezone') {
+        if (typeof action.offsetMinutes === 'number') deviceTimezone = action.offsetMinutes
+        return tzReply(deviceTimezone)
+      }
       if (action.action === 'rtcSync') deviceStatus = status(true)
       if (action.action === 'rtcConfigure') deviceStatus = status(true, action.sources, action.interval)
       return deviceStatus
     },
     decodeRtcStatus,
+    decodeRtcTimezone,
   },
   './useI18n': { useI18n: () => ({ copy: { value: { connection: { connected: 'Connected' } } } }) },
   './useToast': { useToast: () => ({ success() {} }) },
@@ -87,11 +104,16 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 ;(async () => {
   await instrument.connect('ble:test')
   await wait(600)
-  assert.deepEqual(calls.slice(0, 2), [
+  assert.deepEqual(calls.slice(0, 3), [
     { action: 'rtcStatus', deviceId: 'ble:test' },
+    { action: 'rtcTimezone', deviceId: 'ble:test' },
     { action: 'rtcSync', deviceId: 'ble:test', serial: 'TEST-RTC', automatic: true },
   ])
   assert.equal(instrument.rtc.value.valid, true)
+  assert.equal(instrument.rtcTimezone.value, 480)
+  await instrument.setRtcTimezone(-300)
+  assert.deepEqual(calls.at(-1), { action: 'rtcTimezone', deviceId: 'ble:test', serial: 'TEST-RTC', offsetMinutes: -300 })
+  assert.equal(instrument.rtcTimezone.value, -300)
   await instrument.configureRtc(10 | RTC_SOURCE.BOOT_NTP | RTC_SOURCE.APP_BOOT_SCREEN, 60)
   assert.deepEqual(calls.at(-1), { action: 'rtcConfigure', deviceId: 'ble:test', serial: 'TEST-RTC', sources: 58, interval: 60 })
   assert.equal(instrument.rtc.value.sources, 58)
@@ -102,6 +124,7 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
   assert.equal(calls.at(-1).automatic, true)
   await instrument.disconnect()
   assert.equal(instrument.rtc.value, undefined)
+  assert.equal(instrument.rtcTimezone.value, undefined)
   oldFirmware = true
   calls.length = 0
   await instrument.connect('ble:legacy')
@@ -109,7 +132,8 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
   now += 11000
   await wait(400)
   assert.equal(instrument.rtc.value, null)
+  assert.equal(instrument.rtcTimezone.value, null)
   assert.deepEqual(calls, [{ action: 'rtcStatus', deviceId: 'ble:legacy' }])
   await instrument.disconnect()
-  console.log('RTC status decoding, automatic and manual sync, configuration, and legacy firmware passed.')
+  console.log('RTC status, timezone decoding, automatic and manual sync, configuration, and legacy firmware passed.')
 })().catch(error => { console.error(error); process.exit(1) })

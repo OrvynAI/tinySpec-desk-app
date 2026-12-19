@@ -28,6 +28,7 @@ export type ManagementAction =
   | { action: 'rtcStatus'; deviceId: string }
   | { action: 'rtcSync'; deviceId: string; serial: string; automatic: boolean }
   | { action: 'rtcConfigure'; deviceId: string; serial: string; sources: number; interval: number }
+  | { action: 'rtcTimezone'; deviceId: string; serial?: string; offsetMinutes?: number }
   | { action: 'saveWifiProfile'; ssid: string; password: string }
   | { action: 'removeWifiProfile'; ssid: number[] }
   | { action: 'flashControl'; op: number; config?: number[] }
@@ -36,8 +37,11 @@ export type ManagementAction =
   | { action: 'displayPreference'; kind: number; value?: number }
   | { action: 'setField'; field: number; value: number }
   | { action: 'setPageOrder'; order: number[] }
+  | { action: 'pageOrder'; order?: number[] }
   | { action: 'configure'; interval: number; flush: number }
   | { action: 'readPage'; batch: number; row: number; secondHalf: boolean }
+  | { action: 'plantReadPage'; deviceId: string; serial: string; batch: number; row: number }
+  | { action: 'startPlantRecording'; deviceId: string; serial: string }
 
 export interface LiveSpectrum {
   timestampMs: number
@@ -542,6 +546,14 @@ export function decodeRtcStatus(data: DataView): RtcStatus | null {
     driftPpm: data.getInt32(40, true), estimatedErrorMs: word(44) === 0xffffffff ? null : word(44),
     samples: word(48), source: word(52),
   }
+}
+
+export function decodeRtcTimezone(data: DataView): number | null {
+  if (data.byteLength === 0) return null
+  if (data.byteLength !== 4) throw new Error('Invalid RTC timezone length')
+  const offset = data.getInt32(0, true)
+  if (offset < -720 || offset > 840) throw new Error('Invalid RTC timezone offset')
+  return offset
 }
 
 export async function readDevicePower(): Promise<DevicePower> {

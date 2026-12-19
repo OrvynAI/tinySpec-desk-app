@@ -9,11 +9,54 @@ const props = defineProps<{
   wifiStatus?: WifiStationStatus | null
 }>()
 
-const { copy, intlLocale } = useI18n()
-const { rtc, rtcBusy, rtcError, syncRtc, configureRtc } = useInstrument()
+const { copy, intlLocale, locale } = useI18n()
+const { rtc, rtcTimezone, rtcBusy, rtcError, syncRtc, configureRtc, setRtcTimezone } = useInstrument()
 const sources = ref(0)
 const interval = ref(86400)
 const configured = ref(false)
+const tzMinutes = ref(480)
+const tzConfigured = ref(false)
+
+const STANDARD_TIMEZONES: readonly [number, string, string][] = [
+  [-720, '贝克岛', 'Baker Island'],
+  [-660, '美属萨摩亚', 'Pago Pago'],
+  [-600, '檀香山', 'Honolulu'],
+  [-570, '马克萨斯群岛', 'Marquesas'],
+  [-540, '安克雷奇', 'Anchorage'],
+  [-480, '洛杉矶 / 温哥华', 'Los Angeles / Vancouver'],
+  [-420, '丹佛 / 凤凰城', 'Denver / Phoenix'],
+  [-360, '芝加哥 / 墨西哥城', 'Chicago / Mexico City'],
+  [-300, '纽约 / 多伦多', 'New York / Toronto'],
+  [-240, '圣地亚哥 / 哈利法克斯', 'Santiago / Halifax'],
+  [-210, '圣约翰斯', "St. John's"],
+  [-180, '圣保罗 / 布宜诺斯艾利斯', 'Sao Paulo / Buenos Aires'],
+  [-120, '南乔治亚', 'South Georgia'],
+  [-60, '亚速尔群岛', 'Azores'],
+  [0, '伦敦 / 协调世界时', 'London / UTC'],
+  [60, '柏林 / 巴黎', 'Berlin / Paris'],
+  [120, '雅典 / 开罗', 'Athens / Cairo'],
+  [180, '莫斯科 / 利雅得', 'Moscow / Riyadh'],
+  [210, '德黑兰', 'Tehran'],
+  [240, '迪拜 / 巴库', 'Dubai / Baku'],
+  [270, '喀布尔', 'Kabul'],
+  [300, '卡拉奇 / 塔什干', 'Karachi / Tashkent'],
+  [330, '新德里 / 孟买', 'New Delhi / Mumbai'],
+  [345, '加德满都', 'Kathmandu'],
+  [360, '达卡 / 阿拉木图', 'Dhaka / Almaty'],
+  [390, '仰光', 'Yangon'],
+  [420, '曼谷 / 雅加达', 'Bangkok / Jakarta'],
+  [480, '北京 / 上海 / 新加坡', 'Beijing / Shanghai / Singapore'],
+  [525, '尤克拉', 'Eucla'],
+  [540, '东京 / 首尔', 'Tokyo / Seoul'],
+  [570, '阿德莱德 / 达尔文', 'Adelaide / Darwin'],
+  [600, '悉尼 / 墨尔本', 'Sydney / Melbourne'],
+  [630, '豪勋爵岛', 'Lord Howe'],
+  [660, '努美阿 / 所罗门群岛', 'Noumea / Solomon Islands'],
+  [720, '奥克兰 / 斐济', 'Auckland / Fiji'],
+  [765, '查塔姆群岛', 'Chatham Islands'],
+  [780, '努库阿洛法 / 萨摩亚', "Nuku'alofa / Samoa"],
+  [840, '莱恩群岛', 'Kiritimati'],
+]
 const labels = computed(() => [
   [RTC_SOURCE.USB, copy.value.rtc.usb],
   [RTC_SOURCE.BLE, copy.value.rtc.ble],
@@ -31,6 +74,26 @@ const bootNtpWifiNote = computed(() => {
 })
 const sourceName = computed(() => labels.value.find(([bit]) => bit === rtc.value?.source)?.[1] ?? '—')
 const dirty = computed(() => rtc.value && (sources.value !== rtc.value.sources || interval.value !== rtc.value.interval))
+const tzDirty = computed(() => typeof rtcTimezone.value === 'number' && tzMinutes.value !== rtcTimezone.value)
+const tzValid = computed(() => Number.isInteger(tzMinutes.value) && tzMinutes.value >= -720 && tzMinutes.value <= 840)
+const localHostTzMinutes = computed(() => {
+  const raw = -new Date().getTimezoneOffset()
+  return raw >= -720 && raw <= 840 ? raw : null
+})
+const timezoneOptions = computed(() => {
+  const isZh = locale.value === 'zh'
+  const options = STANDARD_TIMEZONES.map(([offset, zh, en]) => ({
+    offset,
+    label: `${formatTzOffset(offset)} · ${isZh ? zh : en}`,
+  }))
+  const extras = [rtcTimezone.value, tzMinutes.value, localHostTzMinutes.value]
+  for (const extra of extras) {
+    if (typeof extra === 'number' && extra >= -720 && extra <= 840 && !options.some(item => item.offset === extra)) {
+      options.push({ offset: extra, label: `${formatTzOffset(extra)} (${extra} min)` })
+    }
+  }
+  return options.sort((a, b) => a.offset - b.offset)
+})
 
 watch(rtc, (status, previous) => {
   if (!status) {
@@ -44,14 +107,34 @@ watch(rtc, (status, previous) => {
   }
 }, { immediate: true })
 
-function formatTime(ms: number) {
+watch(rtcTimezone, (value, previous) => {
+  if (typeof value !== 'number') {
+    tzConfigured.value = false
+    return
+  }
+  if (!tzConfigured.value || previous !== value) {
+    tzMinutes.value = value
+    tzConfigured.value = true
+  }
+}, { immediate: true })
+
+function formatTzOffset(minutes: number): string {
+  const sign = minutes < 0 ? '-' : '+'
+  const abs = Math.abs(minutes)
+  const h = String(Math.floor(abs / 60)).padStart(2, '0')
+  const m = String(abs % 60).padStart(2, '0')
+  return `UTC${sign}${h}:${m}`
+}
+
+function formatTime(ms: number, offsetMinutes = 0) {
   if (ms <= 0) return '—'
   const formatter = new Intl.DateTimeFormat(intlLocale.value, {
     dateStyle: 'medium',
     timeStyle: 'medium',
     timeZone: 'UTC',
   })
-  return `${formatter.format(ms)} UTC`
+  const suffix = offsetMinutes === 0 ? 'UTC' : formatTzOffset(offsetMinutes)
+  return `${formatter.format(ms + offsetMinutes * 60_000)} ${suffix}`
 }
 
 function toggle(bit: number) {
@@ -77,6 +160,10 @@ function toggle(bit: number) {
           <span>{{ rtc.valid ? copy.rtc.valid : copy.rtc.invalid }}</span>
         </div>
         <span class="mono">{{ rtc.valid ? formatTime(rtc.utcMs) : '—' }}</span>
+      </div>
+      <div v-if="typeof rtcTimezone === 'number' && rtc.valid" class="setting-row">
+        <span>{{ copy.rtc.deviceLocalTime }}</span>
+        <span class="mono">{{ formatTime(rtc.utcMs, rtcTimezone) }}</span>
       </div>
       <div class="setting-row">
         <span>{{ copy.rtc.lastSync }}</span>
@@ -170,6 +257,36 @@ function toggle(bit: number) {
           {{ copy.rtc.save }}
         </button>
       </div>
+      <div v-if="typeof rtcTimezone === 'number'" class="setting-row">
+        <div class="setting-info">
+          <label for="rtc-timezone"><strong>{{ copy.rtc.timezone }}</strong></label>
+          <span>{{ copy.rtc.timezoneHint }}</span>
+        </div>
+        <div class="rtc-tz-controls">
+          <select id="rtc-timezone" v-model.number="tzMinutes" class="select rtc-tz-select" :disabled="rtcBusy">
+            <option v-for="option in timezoneOptions" :key="option.offset" :value="option.offset">
+              {{ option.label }}
+            </option>
+          </select>
+          <button
+            v-if="localHostTzMinutes !== null"
+            type="button"
+            class="btn btn-sm"
+            :disabled="rtcBusy || tzMinutes === localHostTzMinutes"
+            @click="tzMinutes = localHostTzMinutes"
+          >
+            {{ copy.rtc.timezoneUseLocal }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="rtcBusy || !tzDirty || !tzValid"
+            @click="setRtcTimezone(tzMinutes)"
+          >
+            {{ copy.rtc.timezoneSave }}
+          </button>
+        </div>
+      </div>
       <p class="setting-row rtc-note">{{ copy.rtc.accuracyNote }}</p>
     </template>
   </section>
@@ -188,6 +305,17 @@ function toggle(bit: number) {
   gap: .25rem;
 }
 #rtc-interval { width: 7rem; }
+.rtc-tz-select {
+  min-width: 14rem;
+  max-width: 20rem;
+}
+.rtc-tz-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+  justify-content: flex-end;
+}
 .rtc-presets { flex-wrap: wrap; }
 .rtc-note {
   font-size: .85rem;
