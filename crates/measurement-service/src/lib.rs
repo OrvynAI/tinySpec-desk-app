@@ -53,6 +53,14 @@ impl LiveMeasurement {
         }
     }
 
+    async fn disconnect_if_link_lost(&mut self, error: &DeviceError) {
+        if device_core::is_link_lost_error(error.as_ref())
+            || device_core::is_remote_revoked_error(error.as_ref())
+        {
+            let _ = self.disconnect().await;
+        }
+    }
+
     pub async fn poll_metric(
         &mut self,
         metric: Capability,
@@ -66,7 +74,13 @@ impl LiveMeasurement {
         if !session.capabilities().contains(&metric) {
             return Ok(MetricReading::Unsupported);
         }
-        session.read_metric(metric, timeout).await
+        match session.read_metric(metric, timeout).await {
+            Ok(reading) => Ok(reading),
+            Err(error) => {
+                self.disconnect_if_link_lost(&error).await;
+                Err(error)
+            }
+        }
     }
 
     pub async fn flicker_waveform(
@@ -78,7 +92,13 @@ impl LiveMeasurement {
                 std::io::Error::new(std::io::ErrorKind::NotConnected, "No active device").into(),
             );
         };
-        session.read_flicker_waveform(timeout).await
+        match session.read_flicker_waveform(timeout).await {
+            Ok(waveform) => Ok(waveform),
+            Err(error) => {
+                self.disconnect_if_link_lost(&error).await;
+                Err(error)
+            }
+        }
     }
 
     pub async fn manage(
@@ -89,7 +109,13 @@ impl LiveMeasurement {
         let session = self.session.as_mut().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "No active device")
         })?;
-        session.manage(request, timeout).await
+        match session.manage(request, timeout).await {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                self.disconnect_if_link_lost(&error).await;
+                Err(error)
+            }
+        }
     }
 
     pub async fn query_runtime(
@@ -101,7 +127,13 @@ impl LiveMeasurement {
         let session = self.session.as_mut().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "No active device")
         })?;
-        session.query_runtime(query, argument, timeout).await
+        match session.query_runtime(query, argument, timeout).await {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                self.disconnect_if_link_lost(&error).await;
+                Err(error)
+            }
+        }
     }
 
     pub async fn request_sampling_window(
@@ -113,9 +145,16 @@ impl LiveMeasurement {
         let session = self.session.as_mut().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "No active device")
         })?;
-        session
+        match session
             .request_sampling_window(mask, duration_100ms, timeout)
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.disconnect_if_link_lost(&error).await;
+                Err(error)
+            }
+        }
     }
 
     pub async fn disconnect(&mut self) -> Result<(), DeviceError> {
@@ -244,5 +283,90 @@ mod tests {
         live.disconnect().await.unwrap();
         assert!(!live.is_connected());
         assert_eq!(disconnects.load(Ordering::Relaxed), 2);
+    }
+
+    struct ErrorSession {
+        identity: DeviceIdentity,
+        next_error: VecDeque<fn() -> DeviceError>,
+        disconnects: Arc<AtomicUsize>,
+    }
+
+    impl DeviceSession for ErrorSession {
+        fn identity(&self) -> &DeviceIdentity {
+            &self.identity
+        }
+
+        fn capabilities(&self) -> &[Capability] {
+            &[Capability::Color]
+        }
+
+        fn acquire_spectrum(&mut self, _: Duration) -> DeviceTask<'_, Option<SpectrumFrame>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn read_metric(&mut self, _: Capability, _: Duration) -> DeviceTask<'_, MetricReading> {
+            let err = self.next_error.pop_front().unwrap()();
+            Box::pin(async move { Err(err) })
+        }
+
+        fn manage(&mut self, _: ManagementRequest, _: Duration) -> DeviceTask<'_, Vec<u8>> {
+            let err = self.next_error.pop_front().unwrap()();
+            Box::pin(async move { Err(err) })
+        }
+
+        fn query_runtime(
+            &mut self,
+            _: RuntimeQuery,
+            _: Option<u8>,
+            _: Duration,
+        ) -> DeviceTask<'_, Vec<u8>> {
+            let err = self.next_error.pop_front().unwrap()();
+            Box::pin(async move { Err(err) })
+        }
+
+        fn disconnect(self: Box<Self>) -> DeviceTask<'static, ()> {
+            Box::pin(async move {
+                self.disconnects.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn non_spectrum_operations_disconnect_on_link_loss_but_not_protocol_rejection() {
+        let mut live = LiveMeasurement::default();
+        let disconnects = Arc::new(AtomicUsize::new(0));
+        let limit = Duration::from_secs(1);
+        live.start(Box::new(ErrorSession {
+            identity: DeviceIdentity {
+                model: "TinySpec".into(),
+                serial_number: None,
+                firmware_version: None,
+                protocol_version: 1,
+            },
+            next_error: [
+                (|| io::Error::other("Runtime query rejected (5)").into()) as fn() -> DeviceError,
+                || io::Error::new(io::ErrorKind::Unsupported, "unsupported").into(),
+                || io::Error::from(io::ErrorKind::BrokenPipe).into(),
+            ]
+            .into(),
+            disconnects: disconnects.clone(),
+        }));
+
+        assert!(live
+            .query_runtime(RuntimeQuery::Settings, None, limit)
+            .await
+            .is_err());
+        assert!(live.is_connected(), "protocol rejection must keep session");
+
+        assert!(live
+            .manage(ManagementRequest::Capabilities, limit)
+            .await
+            .is_err());
+        assert!(live.is_connected(), "unsupported op must keep session");
+
+        assert!(live.poll_metric(Capability::Color, limit).await.is_err());
+        assert!(!live.is_connected(), "BrokenPipe must disconnect session");
+        assert_eq!(disconnects.load(Ordering::Relaxed), 1);
     }
 }

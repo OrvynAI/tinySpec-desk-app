@@ -3,6 +3,7 @@
 mod measurement;
 mod queries;
 mod releases;
+mod sdk_package;
 
 use device_core::DriverRegistry;
 use measurement::{
@@ -21,6 +22,7 @@ fn main() {
     tauri::Builder::default()
         .manage(drivers)
         .manage(releases::UpgradeLock::default())
+        .manage(releases::LocalSdkStore::default())
         .manage(
             reqwest::Client::builder()
                 .no_proxy()
@@ -34,8 +36,15 @@ fn main() {
             scan_tinyspec,
             releases::check_sdk_releases,
             releases::open_sdk_releases,
+            releases::open_sdk_archive_download,
+            releases::import_local_sdk_package,
+            releases::import_local_sdk_paths,
+            releases::get_local_sdk_package,
+            releases::clear_local_sdk_package,
             releases::list_usb_update_targets,
+            releases::list_ble_iap_targets,
             releases::install_sdk_runtime_usb,
+            releases::install_sdk_runtime_ble_iap,
             releases::install_sdk_app_usb,
             releases::install_sdk_app_wifi,
             releases::install_sdk_app_ble,

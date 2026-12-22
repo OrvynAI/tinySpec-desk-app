@@ -3525,10 +3525,11 @@ dependencies = [
 
 [[package]]
 name = "tinyspec-studio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crc32fast",
  "device-core",
+ "flate2",
  "measurement-service",
  "quick-xml",
  "reqwest",
@@ -3549,6 +3550,7 @@ dependencies = [
  "btleplug",
  "crc32fast",
  "device-core",
+ "futures-util",
  "if-addrs",
  "libc",
  "mdns-sd",

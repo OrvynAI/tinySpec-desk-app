@@ -360,7 +360,7 @@ async function copyHex() {
               :x-label="copy.spectrum.wavelength"
               :y-label="copy.spectrum.relativeIntensity"
             />
-            <p v-else class="panel-subtitle">{{ copy.diagnostics.noValidCache }}</p>
+            <p v-else class="panel-subtitle query-empty">{{ copy.diagnostics.noValidCache }}</p>
           </div>
 
           <dl v-if="decodedRows.length" class="kv-list">
@@ -406,6 +406,11 @@ async function copyHex() {
 .query-plot {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
+}
+
+.query-empty {
+  padding: 12px 10px 16px;
+  text-align: center;
 }
 
 .hex-box {

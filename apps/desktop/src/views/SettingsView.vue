@@ -6,6 +6,7 @@ import {
   Clock,
   Download,
   HardDrive,
+  Home,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -16,6 +17,7 @@ import {
 import { computed, onActivated, ref, watch } from 'vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyDeviceState from '../components/EmptyDeviceState.vue'
+import HaSettings from '../components/HaSettings.vue'
 import RtcSettings from '../components/RtcSettings.vue'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
@@ -42,7 +44,7 @@ const toast = useToast()
 const { connected } = useInstrument()
 const { showNir } = useSpectrumDisplay()
 
-type SettingsTab = 'display' | 'recorder' | 'wifi' | 'rtc'
+type SettingsTab = 'display' | 'recorder' | 'wifi' | 'rtc' | 'ha'
 const activeTab = ref<SettingsTab>('display')
 
 const busy = ref(false)
@@ -666,21 +668,23 @@ onActivated(() => {
 
     <section class="panel">
       <header class="panel-header">
-        <h2>{{ copy.settings.localDisplayGroup }}</h2>
+        <h2 class="panel-title">{{ copy.settings.localDisplayGroup }}</h2>
       </header>
-      <div class="setting-row">
-        <div class="setting-info">
-          <strong id="nir-setting-label">{{ copy.settings.fields.nearInfrared.title }}</strong>
-          <span>{{ copy.settings.fields.nearInfrared.desc }}</span>
+      <div class="panel-body">
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong id="nir-setting-label">{{ copy.settings.fields.nearInfrared.title }}</strong>
+            <span>{{ copy.settings.fields.nearInfrared.desc }}</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            class="switch"
+            aria-labelledby="nir-setting-label"
+            :aria-checked="showNir"
+            @click="showNir = !showNir"
+          ><span class="switch-thumb"></span></button>
         </div>
-        <button
-          type="button"
-          role="switch"
-          class="switch"
-          aria-labelledby="nir-setting-label"
-          :aria-checked="showNir"
-          @click="showNir = !showNir"
-        ><span class="switch-thumb"></span></button>
       </div>
     </section>
 
@@ -724,6 +728,15 @@ onActivated(() => {
           >
             <Clock :size="13" aria-hidden="true" />
             {{ copy.rtc.tab }}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'ha'"
+            @click="activeTab = 'ha'"
+          >
+            <Home :size="13" aria-hidden="true" />
+            {{ copy.ha.tab }}
           </button>
         </div>
       </div>
@@ -1192,12 +1205,12 @@ onActivated(() => {
               </template>
 
               <template v-else-if="wifiResult?.mode === 'single'">
-                <div class="wifi-card">
+                <div class="wifi-card wifi-card-single">
                   <span
                     class="badge"
                     :class="wifiResult.saved ? 'badge-success' : ''"
                   >{{ wifiResult.saved ? copy.settings.wifiSingleSaved : copy.settings.wifiSingleUnsaved }}</span>
-                  <strong class="wifi-ssid">
+                  <strong class="wifi-ssid wifi-ssid-wrap">
                     {{ wifiStatus?.connected && wifiStatus.ssid ? wifiStatus.ssid : copy.settings.wifiCredentialHidden }}
                   </strong>
                   <button
@@ -1294,6 +1307,10 @@ onActivated(() => {
         v-else-if="activeTab === 'rtc'"
         :has-saved-wifi="wifiResult === null ? null : hasSavedWifi"
         :wifi-status="wifiStatus"
+      />
+      <HaSettings
+        v-else-if="activeTab === 'ha'"
+        :supported="runtimeFlags"
       />
     </template>
 
@@ -1408,10 +1425,20 @@ onActivated(() => {
 }
 
 .wifi-scan-result {
+  height: auto;
+  min-height: 36px;
+  padding: 8px 12px;
+  line-height: 1.35;
   justify-content: space-between;
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.wifi-scan-result[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
 }
 
 .page-chip {
@@ -1532,11 +1559,29 @@ onActivated(() => {
   background: var(--bg-surface-alt);
 }
 
+.wifi-card-single {
+  flex-wrap: wrap;
+}
+
+.wifi-card .badge,
+.wifi-card .btn {
+  flex: none;
+}
+
 .wifi-ssid {
   flex: 1;
+  min-width: 0;
   font-size: 13px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.wifi-ssid-wrap {
+  min-width: 140px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.4;
 }
 </style>

@@ -577,7 +577,7 @@ onUnmounted(() => {
           </button>
         </div>
       </header>
-      <div class="panel-body">
+      <div class="panel-body device-record-body">
         <div v-if="deviceAccepted" class="banner banner-info" role="status">{{ copy.plant.deviceAccepted }}</div>
         <div v-else-if="deviceBusy" class="banner banner-info" role="status">{{ copy.plant.reading }}</div>
         <div v-else-if="deviceRecordError" class="banner banner-warning" role="alert">{{ deviceRecordError }}</div>
@@ -872,6 +872,12 @@ onUnmounted(() => {
 }
 
 /* Recording panel */
+.device-record-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .record-body {
   display: flex;
   flex-direction: column;

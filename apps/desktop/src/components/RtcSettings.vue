@@ -145,188 +145,194 @@ function toggle(bit: number) {
 <template>
   <section class="panel">
     <header class="panel-header">
-      <h2>{{ copy.rtc.title }}</h2>
+      <h2 class="panel-title">{{ copy.rtc.title }}</h2>
       <button v-if="rtc" type="button" class="btn btn-sm" :disabled="rtcBusy" @click="syncRtc">
         {{ copy.rtc.sync }}
       </button>
     </header>
-    <p v-if="rtcError" class="banner banner-warning" role="alert">{{ copy.rtc.operationError }} · {{ rtcError }}</p>
-    <p v-if="rtc === null" class="setting-row">{{ copy.rtc.unsupported }}</p>
-    <p v-else-if="rtc === undefined" class="setting-row">{{ copy.rtc.loading }}</p>
-    <template v-else>
-      <div class="setting-row">
-        <div class="setting-info">
-          <strong>{{ copy.rtc.status }}</strong>
-          <span>{{ rtc.valid ? copy.rtc.valid : copy.rtc.invalid }}</span>
+    <div class="panel-body rtc-body">
+      <p v-if="rtcError" class="banner banner-warning" role="alert">{{ copy.rtc.operationError }} · {{ rtcError }}</p>
+      <p v-if="rtc === null" class="muted">{{ copy.rtc.unsupported }}</p>
+      <p v-else-if="rtc === undefined && !rtcError" class="muted">{{ copy.rtc.loading }}</p>
+      <div v-else-if="rtc" class="setting-list">
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>{{ copy.rtc.status }}</strong>
+            <span>{{ rtc.valid ? copy.rtc.valid : copy.rtc.invalid }}</span>
+          </div>
+          <span class="mono">{{ rtc.valid ? formatTime(rtc.utcMs) : '—' }}</span>
         </div>
-        <span class="mono">{{ rtc.valid ? formatTime(rtc.utcMs) : '—' }}</span>
-      </div>
-      <div v-if="typeof rtcTimezone === 'number' && rtc.valid" class="setting-row">
-        <span>{{ copy.rtc.deviceLocalTime }}</span>
-        <span class="mono">{{ formatTime(rtc.utcMs, rtcTimezone) }}</span>
-      </div>
-      <div class="setting-row">
-        <span>{{ copy.rtc.lastSync }}</span>
-        <span class="mono">{{ rtc.lastSyncMs ? `${formatTime(rtc.lastSyncMs)} · ${sourceName}` : '—' }}</span>
-      </div>
-      <div class="setting-row">
-        <div class="setting-info">
-          <strong>{{ copy.rtc.offset }}</strong>
-          <span>{{ copy.rtc.offsetHint }}</span>
+        <div v-if="typeof rtcTimezone === 'number' && rtc.valid" class="setting-row">
+          <div class="setting-info">
+            <strong>{{ copy.rtc.deviceLocalTime }}</strong>
+          </div>
+          <span class="mono">{{ formatTime(rtc.utcMs, rtcTimezone) }}</span>
         </div>
-        <span class="mono">{{ rtc.offsetMs === null ? '—' : `${rtc.offsetMs} ms` }}</span>
-      </div>
-      <div class="setting-row">
-        <div class="setting-info">
-          <strong>{{ copy.rtc.drift }}</strong>
-          <span>{{ copy.rtc.driftHint }}</span>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>{{ copy.rtc.lastSync }}</strong>
+          </div>
+          <span class="mono">{{ rtc.lastSyncMs ? `${formatTime(rtc.lastSyncMs)} · ${sourceName}` : '—' }}</span>
         </div>
-        <span class="mono">{{ rtc.samples ? `${rtc.driftPpm} ppm` : '—' }}</span>
-      </div>
-      <div class="setting-row">
-        <span>{{ copy.rtc.error }}</span>
-        <span class="mono">{{ rtc.estimatedErrorMs === null ? '—' : `±${rtc.estimatedErrorMs} ms` }}</span>
-      </div>
-      <div class="setting-row">
-        <span>{{ copy.rtc.samples }}</span>
-        <span class="mono">{{ rtc.samples }}</span>
-      </div>
-      <div class="setting-row">
-        <div class="setting-info">
-          <strong>{{ copy.rtc.sources }}</strong>
-          <span>{{ copy.rtc.sourceHelp }}</span>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>{{ copy.rtc.offset }}</strong>
+            <span>{{ copy.rtc.offsetHint }}</span>
+          </div>
+          <span class="mono">{{ rtc.offsetMs === null ? '—' : `${rtc.offsetMs} ms` }}</span>
         </div>
-        <div class="rtc-sources">
-          <label v-for="[bit, label] in labels" :key="bit">
-            <input type="checkbox" :checked="Boolean(sources & bit)" :disabled="rtcBusy" @change="toggle(bit)" />
-            {{ label }}
-          </label>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>{{ copy.rtc.sources }}</strong>
+            <span>{{ copy.rtc.sourceHelp }}</span>
+          </div>
+          <div class="rtc-sources">
+            <label v-for="[bit, label] in labels" :key="bit">
+              <input type="checkbox" :checked="Boolean(sources & bit)" :disabled="rtcBusy" @change="toggle(bit)" />
+              {{ label }}
+            </label>
+          </div>
         </div>
-      </div>
-      <div class="setting-row">
-        <div class="setting-info">
-          <strong id="rtc-boot-ntp-label">{{ copy.rtc.bootNtp }}</strong>
-          <span>{{ copy.rtc.bootNtpHint }}</span>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong id="rtc-boot-ntp-label">{{ copy.rtc.bootNtp }}</strong>
+            <span>{{ copy.rtc.bootNtpHint }}</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            class="switch"
+            aria-labelledby="rtc-boot-ntp-label"
+            :aria-checked="bootNtpEnabled"
+            :disabled="rtcBusy"
+            @click="toggle(RTC_SOURCE.BOOT_NTP)"
+          ><span class="switch-thumb"></span></button>
         </div>
-        <button
-          type="button"
-          role="switch"
-          class="switch"
-          aria-labelledby="rtc-boot-ntp-label"
-          :aria-checked="bootNtpEnabled"
-          :disabled="rtcBusy"
-          @click="toggle(RTC_SOURCE.BOOT_NTP)"
-        ><span class="switch-thumb"></span></button>
-      </div>
-      <p
-        v-if="bootNtpWifiNote"
-        :class="bootNtpWifiNote.warn ? 'banner banner-warning rtc-wifi-note' : 'setting-row rtc-note'"
-        :role="bootNtpWifiNote.warn ? 'status' : undefined"
-      >
-        {{ bootNtpWifiNote.text }}
-      </p>
-      <div class="setting-row">
-        <div class="setting-info">
-          <strong id="rtc-app-boot-screen-label">{{ copy.rtc.appBootScreen }}</strong>
-          <span>{{ copy.rtc.appBootScreenHint }}</span>
-        </div>
-        <button
-          type="button"
-          role="switch"
-          class="switch"
-          aria-labelledby="rtc-app-boot-screen-label"
-          :aria-checked="appBootScreenEnabled"
-          :disabled="rtcBusy"
-          @click="toggle(RTC_SOURCE.APP_BOOT_SCREEN)"
-        ><span class="switch-thumb"></span></button>
-      </div>
-      <div class="setting-row">
-        <label for="rtc-interval">{{ copy.rtc.interval }}</label>
-        <div class="segmented rtc-presets" role="group" :aria-label="copy.rtc.interval">
-          <button v-for="days in [1, 3, 7, 30]" :key="days" type="button" :aria-pressed="interval === days * 86400" :disabled="rtcBusy" @click="interval = days * 86400">
-            {{ days }} {{ copy.rtc.days }}
-          </button>
-        </div>
-        <input id="rtc-interval" v-model.number="interval" class="input mono" type="number" min="60" max="2592000" step="1" :disabled="rtcBusy" />
-        <button
-          type="button"
-          class="btn btn-sm"
-          :disabled="rtcBusy || !dirty || !Number.isInteger(interval) || interval < 60 || interval > 2592000"
-          @click="configureRtc(sources, interval)"
+        <div
+          v-if="bootNtpWifiNote"
+          :class="bootNtpWifiNote.warn ? 'banner banner-warning rtc-wifi-note' : 'rtc-note'"
+          :role="bootNtpWifiNote.warn ? 'status' : undefined"
         >
-          {{ copy.rtc.save }}
-        </button>
-      </div>
-      <div v-if="typeof rtcTimezone === 'number'" class="setting-row">
-        <div class="setting-info">
-          <label for="rtc-timezone"><strong>{{ copy.rtc.timezone }}</strong></label>
-          <span>{{ copy.rtc.timezoneHint }}</span>
+          {{ bootNtpWifiNote.text }}
         </div>
-        <div class="rtc-tz-controls">
-          <select id="rtc-timezone" v-model.number="tzMinutes" class="select rtc-tz-select" :disabled="rtcBusy">
-            <option v-for="option in timezoneOptions" :key="option.offset" :value="option.offset">
-              {{ option.label }}
-            </option>
-          </select>
-          <button
-            v-if="localHostTzMinutes !== null"
-            type="button"
-            class="btn btn-sm"
-            :disabled="rtcBusy || tzMinutes === localHostTzMinutes"
-            @click="tzMinutes = localHostTzMinutes"
-          >
-            {{ copy.rtc.timezoneUseLocal }}
-          </button>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong id="rtc-app-boot-screen-label">{{ copy.rtc.appBootScreen }}</strong>
+            <span>{{ copy.rtc.appBootScreenHint }}</span>
+          </div>
           <button
             type="button"
-            class="btn btn-sm"
-            :disabled="rtcBusy || !tzDirty || !tzValid"
-            @click="setRtcTimezone(tzMinutes)"
-          >
-            {{ copy.rtc.timezoneSave }}
-          </button>
+            role="switch"
+            class="switch"
+            aria-labelledby="rtc-app-boot-screen-label"
+            :aria-checked="appBootScreenEnabled"
+            :disabled="rtcBusy"
+            @click="toggle(RTC_SOURCE.APP_BOOT_SCREEN)"
+          ><span class="switch-thumb"></span></button>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <label for="rtc-interval"><strong>{{ copy.rtc.interval }}</strong></label>
+          </div>
+          <div class="rtc-interval-controls">
+            <div class="segmented rtc-presets" role="group" :aria-label="copy.rtc.interval">
+              <button v-for="days in [1, 3, 7, 30]" :key="days" type="button" :aria-pressed="interval === days * 86400" :disabled="rtcBusy" @click="interval = days * 86400">
+                {{ days }} {{ copy.rtc.days }}
+              </button>
+            </div>
+            <input id="rtc-interval" v-model.number="interval" class="input mono" type="number" min="60" max="2592000" step="1" :disabled="rtcBusy" />
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="rtcBusy || !dirty || !Number.isInteger(interval) || interval < 60 || interval > 2592000"
+              @click="configureRtc(sources, interval)"
+            >
+              {{ copy.rtc.save }}
+            </button>
+          </div>
+        </div>
+        <div v-if="typeof rtcTimezone === 'number'" class="setting-row">
+          <div class="setting-info">
+            <label for="rtc-timezone"><strong>{{ copy.rtc.timezone }}</strong></label>
+            <span>{{ copy.rtc.timezoneHint }}</span>
+          </div>
+          <div class="rtc-tz-controls">
+            <select id="rtc-timezone" v-model.number="tzMinutes" class="select rtc-tz-select" :disabled="rtcBusy">
+              <option v-for="option in timezoneOptions" :key="option.offset" :value="option.offset">
+                {{ option.label }}
+              </option>
+            </select>
+            <button
+              v-if="localHostTzMinutes !== null"
+              type="button"
+              class="btn btn-sm"
+              :disabled="rtcBusy || tzMinutes === localHostTzMinutes"
+              @click="tzMinutes = localHostTzMinutes"
+            >
+              {{ copy.rtc.timezoneUseLocal }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="rtcBusy || !tzDirty || !tzValid"
+              @click="setRtcTimezone(tzMinutes)"
+            >
+              {{ copy.rtc.timezoneSave }}
+            </button>
+          </div>
         </div>
       </div>
-      <p class="setting-row rtc-note">{{ copy.rtc.accuracyNote }}</p>
-    </template>
+    </div>
   </section>
 </template>
 
 <style scoped>
+.rtc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
 .rtc-sources {
   display: flex;
   flex-wrap: wrap;
-  gap: .75rem;
+  gap: 10px 14px;
   justify-content: flex-end;
 }
 .rtc-sources label {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: .25rem;
+  gap: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.rtc-interval-controls,
+.rtc-tz-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
 }
 #rtc-interval { width: 7rem; }
 .rtc-tz-select {
   min-width: 14rem;
   max-width: 20rem;
 }
-.rtc-tz-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: .5rem;
-  justify-content: flex-end;
-}
 .rtc-presets { flex-wrap: wrap; }
 .rtc-note {
-  font-size: .85rem;
+  padding: 8px 0;
+  font-size: 12px;
   color: var(--text-muted);
+  border-bottom: 1px solid var(--border-subtle);
 }
 .rtc-wifi-note {
-  margin: .25rem 0;
-  font-size: .85rem;
+  margin: 8px 0;
+  font-size: 12.5px;
 }
 @media (max-width: 700px) {
   .setting-row { flex-wrap: wrap; }
-  .rtc-sources { justify-content: flex-start; }
+  .rtc-sources,
+  .rtc-interval-controls,
+  .rtc-tz-controls { justify-content: flex-start; }
 }
 </style>

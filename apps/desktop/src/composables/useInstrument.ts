@@ -3,9 +3,11 @@ import {
   connectTinySpec,
   disconnectTinySpec,
   isDesktopRuntime,
+  onInstrumentConnectionLost,
   readDevicePower,
   decodeRtcStatus,
   decodeRtcTimezone,
+  type ConnectionLostEvent,
   type RtcStatus,
   type ManagementAction,
   readFlickerWaveform,
@@ -15,6 +17,8 @@ import {
   requestSamplingWindow,
   SAMPLING_MASK,
   scanTinySpec,
+  DEVICE_PAGE_RELEASE,
+  DEVICE_PAGE_STANDBY,
   setDevicePage,
   type ColorMetricData,
   type ConnectedDevice,
@@ -121,6 +125,7 @@ const remotePageSupported = ref<boolean | null>(null)
 const irHighSpeedSupported = ref<boolean | null>(null)
 let pendingSyncPromise: Promise<boolean> | null = null
 let pendingSyncTarget: number | null = null
+let standbyRequestedForGeneration = -1
 
 const power = ref<DevicePower | undefined>()
 const powerState = ref<'loading' | 'unsupported' | 'error' | 'ready'>('loading')
@@ -153,7 +158,9 @@ async function operateRtc(action: ManagementAction) {
     const status = decodeRtcStatus(await requestManagement(action))
     if (generation === pollingGeneration) rtc.value = status
   } catch (cause) {
-    if (generation === pollingGeneration) rtcError.value = String(cause)
+    if (generation !== pollingGeneration) return
+    if (handleTransportFailure(cause)) return
+    rtcError.value = String(cause)
   } finally {
     if (operation === rtcOperation) rtcBusy.value = false
   }
@@ -176,7 +183,9 @@ async function setRtcTimezone(offsetMinutes: number) {
     )
     if (generation === pollingGeneration) rtcTimezone.value = saved
   } catch (cause) {
-    if (generation === pollingGeneration) rtcError.value = String(cause)
+    if (generation !== pollingGeneration) return
+    if (handleTransportFailure(cause)) return
+    rtcError.value = String(cause)
   } finally {
     if (operation === rtcOperation) rtcBusy.value = false
   }
@@ -206,7 +215,7 @@ async function pollRtc() {
   }
 }
 let nextWifiActivity = 0
-const WIFI_ACTIVITY_INTERVAL_MS = 5000
+const SESSION_HEARTBEAT_INTERVAL_MS = 2000
 
 const spectrum = ref<LiveSpectrum | undefined>()
 const heldFrame = ref<LiveSpectrum | undefined>()
@@ -222,6 +231,7 @@ let nextWaveformRead = 0
 
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let scanTimer: ReturnType<typeof setInterval> | undefined
+let unlistenConnectionLost: (() => void) | undefined
 let pollingGeneration = 0
 let lastFrameAt = 0
 let metricCursor = 0
@@ -345,6 +355,82 @@ function stopPolling() {
   pendingWindow = undefined
 }
 
+function isRemoteRevokedError(cause: unknown): boolean {
+  return String(cause).includes('rejected (8)')
+}
+
+function isLinkLostError(cause: unknown): boolean {
+  const msg = String(cause).toLowerCase()
+  return (
+    msg.includes('broken pipe') ||
+    msg.includes('no active device') ||
+    msg.includes('usb session closed') ||
+    msg.includes('usb query timed out') ||
+    msg.includes('bluetooth read timed out') ||
+    msg.includes('bluetooth write timed out') ||
+    msg.includes('device not configured') ||
+    msg.includes('input/output error') ||
+    msg.includes('deadline has elapsed') ||
+    msg.includes('not connected') ||
+    msg.includes('disconnected') ||
+    msg.includes('connection reset') ||
+    msg.includes('connection refused') ||
+    msg.includes('connection aborted') ||
+    msg.includes('disappeared')
+  )
+}
+
+function handleConnectionLost(reason: ConnectionLostEvent['reason'], cause?: unknown) {
+  if (reason === 'revoked') {
+    void handleRemoteRevoked()
+    return
+  }
+  if (!connected.value && phase.value !== 'connecting') return
+  stopPolling()
+  if (reason === 'released') {
+    connectionError.value = ''
+    phase.value = 'idle'
+    return
+  }
+  phase.value = 'lost'
+  const toast = useToast()
+  const { copy } = useI18n()
+  toast.warning?.(copy.value.connection.lostToast)
+  if (cause !== undefined) {
+    console.error('instrument connection lost', cause)
+  }
+  void disconnectTinySpec().catch(() => {})
+  void scan(true)
+}
+
+function handleTransportFailure(cause: unknown): boolean {
+  if (isRemoteRevokedError(cause)) {
+    handleConnectionLost('revoked', cause)
+    return true
+  }
+  if (isLinkLostError(cause)) {
+    handleConnectionLost('lost', cause)
+    return true
+  }
+  return false
+}
+
+async function handleRemoteRevoked() {
+  if (!connected.value && phase.value !== 'lost') return
+  stopPolling()
+  connectionError.value = ''
+  phase.value = 'disconnecting'
+  const toast = useToast()
+  const { copy } = useI18n()
+  try {
+    await disconnectTinySpec().catch(() => {})
+  } finally {
+    phase.value = 'idle'
+    toast.warning?.(copy.value.connection.remoteRevokedToast)
+    void scan(true)
+  }
+}
+
 async function pollPower(generation: number) {
   if (powerSupported === false) return
   try {
@@ -361,8 +447,9 @@ async function pollPower(generation: number) {
     if (generation !== pollingGeneration) return
     power.value = sample
     powerState.value = 'ready'
-  } catch {
+  } catch (cause) {
     if (generation !== pollingGeneration) return
+    if (handleTransportFailure(cause)) return
     power.value = undefined
     powerState.value = powerSupported ? 'error' : 'unsupported'
     powerSupported ??= false
@@ -393,6 +480,7 @@ async function pollMetric(generation: number, kind: MetricKind, revision: number
     }
   } catch (cause) {
     if (generation !== pollingGeneration || revision !== samplingViewRevision) return
+    if (handleTransportFailure(cause)) return
     const copyMap = { ...metrics.value }
     delete copyMap[kind]
     metrics.value = copyMap
@@ -424,6 +512,7 @@ async function renewBackgroundWindow(generation: number, view: ViewId): Promise<
       return changed
     } catch (cause) {
       if (generation !== pollingGeneration || revision !== samplingViewRevision) return false
+      if (handleTransportFailure(cause)) return false
       const msg = String(cause)
       if (msg.includes('unavailable') || msg.includes('Unsupported') || msg.includes('rejected (5)')) {
         backgroundWindowSupported.value = false
@@ -452,16 +541,28 @@ async function pollLoop(generation: number) {
   const plan = PAGE_SAMPLING[view]
   const pageCurrent = () => generation === pollingGeneration && revision === samplingViewRevision
   try {
-    // The firmware closes inactive Wi-Fi after leaving its setup page.
-    // Keep the session active even on views that do not request measurements.
-    if (instrument.value?.transport === 'Wi-Fi' && performance.now() >= nextWifiActivity) {
-      nextWifiActivity = performance.now() + WIFI_ACTIVITY_INTERVAL_MS
-      try {
-        await requestManagement({ action: 'capabilities' })
-      } catch {
-        // Retry on the next interval. Older firmware may reject this query.
+    // Keep control sessions alive and detect disconnects on non-measurement views
+    // (e.g. Settings/Updates/Flash). When measurement polling is active, traffic
+    // already refreshes the device session timer and surfaces link loss.
+    const transport = instrument.value?.transport
+    const hasMeasurementPoll = pageCurrent() && !flashSessionActive.value &&
+      Boolean(plan.spectrum || plan.metrics?.length)
+    if (
+      (transport === 'Wi-Fi' || transport === 'USB' || transport === 'BLE') &&
+      !flashSessionActive.value &&
+      performance.now() >= nextWifiActivity
+    ) {
+      nextWifiActivity = performance.now() + SESSION_HEARTBEAT_INTERVAL_MS
+      if (!hasMeasurementPoll) {
+        try {
+          await requestManagement({ action: 'capabilities' })
+        } catch (cause) {
+          if (generation !== pollingGeneration) return
+          if (handleTransportFailure(cause)) return
+          // Retry on the next interval. Older firmware may reject this query.
+        }
+        if (generation !== pollingGeneration) return
       }
-      if (generation !== pollingGeneration) return
     }
     if (pageCurrent() && !flashSessionActive.value) {
       await renewBackgroundWindow(generation, view)
@@ -493,13 +594,15 @@ async function pollLoop(generation: number) {
     pollTimer = setTimeout(() => void pollLoop(generation), pageCurrent() ? 240 : 0)
   } catch (cause) {
     if (generation !== pollingGeneration) return
-    if (!pageCurrent()) {
+    if (isRemoteRevokedError(cause)) {
+      handleConnectionLost('revoked', cause)
+      return
+    }
+    if (!pageCurrent() && !isLinkLostError(cause)) {
       pollTimer = setTimeout(() => void pollLoop(generation), 0)
       return
     }
-    stopPolling()
-    phase.value = 'lost'
-    console.error('read live measurement', cause)
+    handleConnectionLost('lost', cause)
   }
 }
 
@@ -561,10 +664,18 @@ async function connect(targetId?: string) {
 
 async function disconnect() {
   if (!connected.value && phase.value !== 'lost') return
+  const transport = instrument.value?.transport
+  const shouldRelease =
+    connected.value &&
+    remotePageSupported.value !== false &&
+    (transport === 'Wi-Fi' || transport === 'BLE' || transport === 'USB')
   stopPolling()
   connectionError.value = ''
   phase.value = 'disconnecting'
   try {
+    if (shouldRelease) {
+      await setDevicePage(DEVICE_PAGE_RELEASE).catch(() => {})
+    }
     await disconnectTinySpec()
   } catch (cause) {
     connectionError.value = String(cause)
@@ -590,13 +701,30 @@ async function switchInstrumentPage(pageIndex: number, silent = false): Promise<
   try {
     await setDevicePage(pageIndex)
     lastSyncedPage.value = pageIndex
+    standbyRequestedForGeneration = -1
     remotePageSupported.value = true
     if (!silent) {
       toast.success(`${copy.value.connection.pageAccepted} (${copy.value.instrumentPages[pageIndex]})`)
     }
     return true
   } catch (cause) {
+    if (isRemoteRevokedError(cause)) {
+      handleConnectionLost('revoked', cause)
+      return false
+    }
     const failure = String(cause)
+    if (isLinkLostError(cause)) {
+      if (!silent && wirelessSwitch && !failure.startsWith('Runtime query rejected')) {
+        stopPolling()
+        phase.value = 'lost'
+        toast.warning?.(copy.value.connection.pageLinkUncertain)
+        void disconnectTinySpec().catch(() => {})
+        void scan(true)
+      } else {
+        handleConnectionLost('lost', cause)
+      }
+      return false
+    }
     if (!silent) {
       if (wirelessSwitch && !failure.startsWith('Runtime query rejected')) {
         toast.warning(copy.value.connection.pageLinkUncertain)
@@ -662,12 +790,33 @@ watch(activeView, (view) => {
   if (view === 'spectrum') lastFrameAt = performance.now()
 }, { flush: 'sync' })
 
+async function enterDeviceStandby(): Promise<void> {
+  if (!connected.value || autoSyncPage.value || remotePageSupported.value === false) return
+  const transport = instrument.value?.transport
+  if (transport !== 'Wi-Fi' && transport !== 'BLE' && transport !== 'USB') return
+  const generation = pollingGeneration
+  if (standbyRequestedForGeneration === generation) return
+  standbyRequestedForGeneration = generation
+  lastSyncedPage.value = null
+  try {
+    await setDevicePage(DEVICE_PAGE_STANDBY)
+  } catch {
+    // Older firmware without remote standby (status 4) or transient bus busy: ignore silently.
+  }
+}
+
 watch(
   [activeView, connected, autoSyncPage, irHighSpeedSupported],
   ([view, isConn, enabled]) => {
-    if (!isConn) return
+    if (!isConn) {
+      standbyRequestedForGeneration = -1
+      return
+    }
     if (enabled && VIEW_TO_DEVICE_PAGE[view] !== undefined) {
+      standbyRequestedForGeneration = -1
       void ensureViewDevicePage(view)
+    } else if (!enabled) {
+      void enterDeviceStandby()
     }
   },
 )
@@ -690,6 +839,7 @@ async function captureWaveform() {
     }
   } catch (cause) {
     if (generation !== pollingGeneration || revision !== samplingViewRevision) return
+    if (handleTransportFailure(cause)) return
     waveform.value = undefined
     waveformError.value = String(cause)
   } finally {
@@ -703,6 +853,17 @@ async function captureWaveform() {
 function startLifecycle() {
   if (lifecycleStarted) return
   lifecycleStarted = true
+  if (typeof onInstrumentConnectionLost === 'function') {
+    void onInstrumentConnectionLost((event) => {
+      handleConnectionLost(event.reason, event.message)
+    }).then((unlisten) => {
+      if (lifecycleStarted) {
+        unlistenConnectionLost = unlisten
+      } else {
+        unlisten()
+      }
+    })
+  }
   void scan(false)
   scanTimer = setInterval(() => {
     if ((phase.value === 'idle' || phase.value === 'lost') && !scanning.value) {
@@ -712,6 +873,10 @@ function startLifecycle() {
 }
 
 function stopLifecycle() {
+  if (unlistenConnectionLost) {
+    unlistenConnectionLost()
+    unlistenConnectionLost = undefined
+  }
   if (scanTimer !== undefined) {
     clearInterval(scanTimer)
     scanTimer = undefined

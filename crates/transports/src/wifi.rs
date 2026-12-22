@@ -1,6 +1,7 @@
 //! Local HTTP Runtime queries and discovery for the official TinySpec App.
 use device_core::{
-    Capability, DeviceError, DeviceTask, RuntimeReply, RuntimeTransport, RUNTIME_QUERY_MAX,
+    Capability, DeviceError, DeviceTask, RuntimeQuery, RuntimeReply, RuntimeTransport,
+    RUNTIME_QUERY_MAX,
 };
 use serde::Deserialize;
 use std::{
@@ -46,6 +47,43 @@ impl WifiLink {
             data.extend_from_slice(&chunk);
         }
         Ok(data)
+    }
+    async fn read_body(
+        &self,
+        request: reqwest::RequestBuilder,
+        limit: Duration,
+        max: usize,
+    ) -> Result<Vec<u8>, DeviceError> {
+        let retry = request.try_clone();
+        match self.body(request, limit, max).await {
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|error| error.is_timeout() || error.is_connect()) =>
+            {
+                match retry {
+                    Some(request) => self.body(request, limit, max).await,
+                    None => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+}
+
+// Only repeat idempotent Runtime queries when the HTTP exchange failed.
+fn retryable_query(command: u8, argument: &[u8]) -> bool {
+    match (command, argument) {
+        (command, []) => [
+            RuntimeQuery::Description,
+            RuntimeQuery::RuntimeInfo,
+            RuntimeQuery::CommandCapabilities,
+            RuntimeQuery::Spectrum,
+        ]
+        .iter()
+        .any(|query| *query as u8 == command),
+        (command, [_]) => command == RuntimeQuery::SensorCache as u8,
+        _ => false,
     }
 }
 
@@ -111,6 +149,21 @@ struct Frame {
     values: Option<Vec<u32>>,
 }
 
+fn map_wifi_error(error: DeviceError) -> DeviceError {
+    if let Some(req_err) = error.downcast_ref::<reqwest::Error>() {
+        if req_err.is_timeout() {
+            return io::Error::new(io::ErrorKind::TimedOut, req_err.to_string()).into();
+        }
+        if req_err.is_connect() {
+            return io::Error::new(io::ErrorKind::ConnectionRefused, req_err.to_string()).into();
+        }
+        if req_err.is_body() || (req_err.is_request() && !req_err.is_status()) {
+            return io::Error::new(io::ErrorKind::ConnectionReset, req_err.to_string()).into();
+        }
+    }
+    error
+}
+
 impl RuntimeTransport for WifiLink {
     fn query<'a>(
         &'a mut self,
@@ -124,16 +177,20 @@ impl RuntimeTransport for WifiLink {
             }
             let mut request = vec![command];
             request.extend(argument);
-            let data = self
-                .body(
-                    self.client
-                        .post(format!("http://{}/api/query", self.host))
-                        .header("Content-Type", "application/octet-stream")
-                        .body(request),
-                    limit,
-                    RUNTIME_QUERY_MAX + 4,
-                )
-                .await?;
+            let request = self
+                .client
+                .post(format!("http://{}/api/query", self.host))
+                .header("Content-Type", "application/octet-stream")
+                .body(request);
+            let data = if retryable_query(command, argument) {
+                self.read_body(request, limit, RUNTIME_QUERY_MAX + 4)
+                    .await
+                    .map_err(map_wifi_error)?
+            } else {
+                self.body(request, limit, RUNTIME_QUERY_MAX + 4)
+                    .await
+                    .map_err(map_wifi_error)?
+            };
             if data.len() < 4 || data[0..2] != [3, command] || data[3] != 0 {
                 return Err(io::Error::other("Invalid TinySpec HTTP query response").into());
             }
@@ -147,12 +204,13 @@ impl RuntimeTransport for WifiLink {
     fn sensor(&mut self, kind: u8, limit: Duration) -> DeviceTask<'_, RuntimeReply> {
         Box::pin(async move {
             let data = self
-                .body(
+                .read_body(
                     self.client.get(format!("http://{}/api/live", self.host)),
                     limit,
                     65536,
                 )
-                .await?;
+                .await
+                .map_err(map_wifi_error)?;
             let snapshot: Snapshot = serde_json::from_slice(&data)?;
             let mut frames = snapshot
                 .frames
@@ -212,12 +270,16 @@ impl RuntimeTransport for WifiLink {
                 .get(format!("http://{}/api/wifi/saved", self.host))
                 .timeout(limit)
                 .send()
-                .await?;
+                .await
+                .map_err(|err| map_wifi_error(err.into()))?;
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(None);
             }
             let status = response.status();
-            let bytes = response.bytes().await?;
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|err| map_wifi_error(err.into()))?;
             if !status.is_success() {
                 if let Ok(err) = serde_json::from_slice::<PortalErrorMessage>(&bytes) {
                     if let Some(msg) = err.message {
@@ -244,12 +306,16 @@ impl RuntimeTransport for WifiLink {
                 .body(body)
                 .timeout(limit)
                 .send()
-                .await?;
+                .await
+                .map_err(|err| map_wifi_error(err.into()))?;
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(None);
             }
             let status = response.status();
-            let bytes = response.bytes().await?;
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|err| map_wifi_error(err.into()))?;
             if !status.is_success() {
                 if let Ok(err) = serde_json::from_slice::<PortalErrorMessage>(&bytes) {
                     if let Some(msg) = err.message {
@@ -281,7 +347,10 @@ impl RuntimeTransport for WifiLink {
                     .body(if enabled { "enabled=1" } else { "enabled=0" }),
                 None => self.client.get(url),
             };
-            let data = self.body(request, limit, 8192).await?;
+            let data = self
+                .body(request, limit, 8192)
+                .await
+                .map_err(map_wifi_error)?;
             let settings: SettingsResponse = serde_json::from_slice(&data)?;
             match settings.flash_page {
                 Some(0) => Ok(Some(false)),
@@ -369,6 +438,14 @@ pub async fn candidates(duration: Duration) -> Result<Vec<DiscoveredEndpoint>, D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_only_applies_to_known_read_operations() {
+        assert!(retryable_query(RuntimeQuery::Description as u8, &[]));
+        assert!(retryable_query(RuntimeQuery::SensorCache as u8, &[1]));
+        assert!(!retryable_query(RuntimeQuery::RemotePage as u8, &[0]));
+        assert!(!retryable_query(RuntimeQuery::Settings as u8, &[1]));
+    }
 
     #[test]
     fn only_probe_ap_on_its_associated_subnet() {

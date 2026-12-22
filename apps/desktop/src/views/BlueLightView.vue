@@ -260,7 +260,7 @@ onUnmounted(stopPolling)
       </section>
 
       <!-- Detailed Metrics Grid -->
-      <section class="kpi-grid">
+      <section class="kpi-grid-3">
         <article class="kpi-card">
           <div class="kpi-label"><span class="kpi-label-left">{{ copy.blueLight.hLabel }}</span></div>
           <div class="kpi-value">{{ formattedH(reading?.hPercent) }}</div>

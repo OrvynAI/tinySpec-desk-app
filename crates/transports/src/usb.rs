@@ -6,7 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PAYLOAD: usize = 1040;
+pub const MAX_OIAP_PAYLOAD: usize = 1040;
+const MAX_PAYLOAD: usize = MAX_OIAP_PAYLOAD;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsbPortInfo {
@@ -47,7 +48,11 @@ pub struct UsbLink {
 impl UsbLink {
     pub fn open(path: &str) -> Result<Self, DeviceError> {
         if !candidates()?.iter().any(|candidate| candidate == path) {
-            return Err(io::Error::other("TinySpec USB endpoint disappeared").into());
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "TinySpec USB endpoint disappeared",
+            )
+            .into());
         }
         #[cfg(unix)]
         let builder = serialport::new(path, 115200)
@@ -101,7 +106,7 @@ impl UsbLink {
         let mut port = self
             .port
             .take()
-            .ok_or_else(|| io::Error::other("USB session closed"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "USB session closed"))?;
         self.sequence = self.sequence.wrapping_add(1);
         let sequence = self.sequence;
         let mut buffer = std::mem::take(&mut self.buffer);
@@ -181,6 +186,14 @@ fn open_windows(path: &str) -> Result<Box<dyn SerialPort>, DeviceError> {
         port.set_timeout(Duration::from_millis(100))?;
         Ok(Box::new(port))
     }
+}
+
+pub fn encode_oiap_frame(command: u8, sequence: u32, payload: &[u8]) -> Vec<u8> {
+    encode(command, sequence, payload)
+}
+
+pub fn parse_oiap_frame(buffer: &mut Vec<u8>) -> Option<(u8, u8, u8, u32, Vec<u8>)> {
+    parse(buffer)
 }
 
 fn encode(command: u8, sequence: u32, payload: &[u8]) -> Vec<u8> {

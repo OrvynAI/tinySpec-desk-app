@@ -71,12 +71,32 @@ pub async fn connect_runtime(
     } else if !supports(&bitmap, 0x5e) {
         capabilities.clear();
     }
+    // The command bitmap describes protocol support, not installed sensors.
+    // Missing UV hardware otherwise keeps returning an empty cache (-6).
+    if supports(&bitmap, 0x50) {
+        if let Ok(reply) = link.query(0x50, &[], limit).await {
+            if reply.status == 0 && uv_hardware_present(&reply.data) == Some(false) {
+                capabilities.retain(|&item| item != Capability::Ultraviolet);
+            }
+        }
+    }
     Ok(Box::new(RuntimeSession {
         identity,
         link,
         capabilities,
         bitmap,
     }))
+}
+
+fn uv_hardware_present(board: &[u8]) -> Option<bool> {
+    if board.len() != 36 || board[..4] != 1u32.to_le_bytes() {
+        return None;
+    }
+    match u32::from_le_bytes(board[32..36].try_into().ok()?) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 pub async fn open_ble_runtime_link(
@@ -382,6 +402,20 @@ mod tests {
     struct MockGatt {
         replies: VecDeque<Vec<u8>>,
         requests: Vec<Vec<u8>>,
+    }
+
+    #[test]
+    fn uv_hardware_detection_distinguishes_absent_present_and_unknown() {
+        let mut board = vec![0; 36];
+        board[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(uv_hardware_present(&board), Some(false));
+        board[32..36].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(uv_hardware_present(&board), Some(true));
+        board[32..36].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(uv_hardware_present(&board), None);
+        assert_eq!(uv_hardware_present(&board[..32]), None);
+        board[0] = 2;
+        assert_eq!(uv_hardware_present(&board), None);
     }
     impl Transport for MockGatt {
         fn write<'a>(&'a mut self, bytes: &'a [u8], _: Duration) -> DeviceTask<'a, ()> {

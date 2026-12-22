@@ -5,13 +5,13 @@ use std::{
     net::SocketAddrV4,
     time::{Duration, Instant},
 };
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tinyspec_transports::{usb, wifi};
 use tokio::sync::Mutex;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use {
-    tinyspec_driver::{DRIVER_ID, SERVICE_UUID, VALUE_UUID},
+    tinyspec_driver::{DRIVER_ID, IAP_SERVICE_UUID, SERVICE_UUID, VALUE_UUID},
     tinyspec_transports::ble::BleScan,
 };
 
@@ -55,6 +55,15 @@ impl Default for DesktopMeasurement {
     }
 }
 
+pub const CONNECTION_LOST_EVENT: &str = "instrument-connection-lost";
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionLostEvent {
+    pub reason: &'static str,
+    pub message: String,
+}
+
 impl DesktopMeasurement {
     pub fn is_connected(&self) -> bool {
         self.live.is_connected()
@@ -79,6 +88,33 @@ impl DesktopMeasurement {
         self.glass_reference = None;
         self.glass_latest = None;
         self.live.disconnect().await
+    }
+
+    pub async fn disconnect_and_notify(&mut self, app: &AppHandle, reason: &'static str, message: String) {
+        let was_connected = self.connected_id.is_some() || self.live.is_connected();
+        let _ = self.disconnect().await;
+        if was_connected {
+            let _ = app.emit(
+                CONNECTION_LOST_EVENT,
+                ConnectionLostEvent { reason, message },
+            );
+        }
+    }
+
+    pub async fn handle_session_error(
+        &mut self,
+        app: &AppHandle,
+        error: device_core::DeviceError,
+    ) -> String {
+        let message = error.to_string();
+        if device_core::is_remote_revoked_error(error.as_ref()) {
+            self.disconnect_and_notify(app, "revoked", message.clone())
+                .await;
+        } else if device_core::is_link_lost_error(error.as_ref()) {
+            self.disconnect_and_notify(app, "lost", message.clone())
+                .await;
+        }
+        message
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -168,7 +204,16 @@ async fn discover() -> Result<(BleScan, Vec<DeviceCandidate>), String> {
                 .services
                 .iter()
                 .any(|uuid| uuid.as_u128() == SERVICE_UUID);
-            (name_match || service_match).then(|| DeviceCandidate {
+            let iap_only = !service_match
+                && (adv
+                    .services
+                    .iter()
+                    .any(|uuid| uuid.as_u128() == IAP_SERVICE_UUID)
+                    || adv
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("tinyspec-iap")));
+            (!iap_only && (name_match || service_match)).then(|| DeviceCandidate {
                 id: format!("ble:{}", adv.id),
                 name: adv.name.unwrap_or_else(|| "TinySpec".into()),
                 transport: "BLE",
@@ -403,34 +448,38 @@ fn decode_live_spectrum_snapshot(bytes: &[u8]) -> Result<LiveSpectrum, String> {
 
 #[tauri::command]
 pub async fn read_live_spectrum(
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<Option<LiveSpectrum>, String> {
     let mut state = state.lock().await;
     let limit = Duration::from_secs(3);
-    if let Ok(bytes) = state
+    match state
         .live
         .query_runtime(device_core::RuntimeQuery::Spectrum, None, limit)
         .await
     {
-        return decode_live_spectrum_snapshot(&bytes).map(Some);
+        Ok(bytes) => return decode_live_spectrum_snapshot(&bytes).map(Some),
+        Err(error)
+            if device_core::is_remote_revoked_error(error.as_ref())
+                || device_core::is_link_lost_error(error.as_ref()) =>
+        {
+            return Err(state.handle_session_error(&app, error).await);
+        }
+        Err(_) => {}
     }
     // Older firmware can still supply raw sensor counts.
-    state
-        .live
-        .poll(Duration::from_secs(2))
-        .await
-        .map(|frame| {
-            frame.map(|frame| LiveSpectrum {
-                timestamp_ms: frame.timestamp_ms,
-                integration_us: frame.integration_us,
-                gain_milli: frame.gain_milli,
-                flags: frame.flags,
-                wavelength_nm: frame.spectrum.wavelength_nm,
-                counts: frame.spectrum.values,
-                relative_spectrum: None,
-            })
-        })
-        .map_err(|error| error.to_string())
+    match state.live.poll(Duration::from_secs(2)).await {
+        Ok(frame) => Ok(frame.map(|frame| LiveSpectrum {
+            timestamp_ms: frame.timestamp_ms,
+            integration_us: frame.integration_us,
+            gain_milli: frame.gain_milli,
+            flags: frame.flags,
+            wavelength_nm: frame.spectrum.wavelength_nm,
+            counts: frame.spectrum.values,
+            relative_spectrum: None,
+        })),
+        Err(error) => Err(state.handle_session_error(&app, error).await),
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +604,7 @@ pub enum LiveMetric {
 #[tauri::command]
 pub async fn read_live_metric(
     kind: MetricKind,
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<LiveMetric, String> {
     use device_core::{Capability, MetricReading, MetricValue};
@@ -565,13 +615,15 @@ pub async fn read_live_metric(
         MetricKind::Ultraviolet => Capability::Ultraviolet,
         MetricKind::Flicker => Capability::Flicker,
     };
-    let reading = state
-        .lock()
-        .await
+    let mut guard = state.lock().await;
+    let reading = match guard
         .live
         .poll_metric(capability, Duration::from_secs(2))
         .await
-        .map_err(|error| error.to_string())?;
+    {
+        Ok(reading) => reading,
+        Err(error) => return Err(guard.handle_session_error(&app, error).await),
+    };
     Ok(match reading {
         MetricReading::Unsupported => LiveMetric::Unsupported,
         MetricReading::SensorError(code) => LiveMetric::SensorError { code },
@@ -676,21 +728,17 @@ pub struct LiveWaveform {
 
 #[tauri::command]
 pub async fn read_flicker_waveform(
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<Option<LiveWaveform>, String> {
-    state
-        .lock()
-        .await
-        .live
-        .flicker_waveform(Duration::from_secs(3))
-        .await
-        .map(|item| {
-            item.map(|frame| LiveWaveform {
-                timestamp_ms: frame.timestamp_ms,
-                counts: frame.counts,
-            })
-        })
-        .map_err(|error| error.to_string())
+    let mut guard = state.lock().await;
+    match guard.live.flicker_waveform(Duration::from_secs(3)).await {
+        Ok(item) => Ok(item.map(|frame| LiveWaveform {
+            timestamp_ms: frame.timestamp_ms,
+            counts: frame.counts,
+        })),
+        Err(error) => Err(guard.handle_session_error(&app, error).await),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -765,17 +813,64 @@ pub enum ManagementAction {
     PlantReadPage { device_id: String, serial: String, batch: u32, row: u32 },
     StartPlantRecording { device_id: String, serial: String },
     Start,
+    HaMonitorStatus,
+    HaMonitorConfigure {
+        #[serde(rename = "intervalS")]
+        interval_s: u16,
+    },
+    HaMonitorSetArmed {
+        armed: bool,
+    },
+    HaLiveStatus,
+    HaLiveSet {
+        enabled: bool,
+    },
+    MqttStatus,
+    MqttConfigure {
+        broker: String,
+        port: u16,
+        #[serde(rename = "intervalS")]
+        interval_s: u16,
+        username: String,
+        password: String,
+        #[serde(rename = "caPem", default)]
+        ca_pem: String,
+        compact: bool,
+        #[serde(default = "default_true")]
+        tls: bool,
+    },
+    MqttSetEnabled {
+        enabled: bool,
+    },
+    MqttSetMode {
+        compact: bool,
+    },
+    MqttReset,
+    MqttDiagnostics,
+    ConnectionStatus,
+    ConnectionSet {
+        link: u8,
+        compact: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[tauri::command]
 pub async fn manage_tinyspec(
     action: ManagementAction,
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<Vec<u8>, String> {
     use device_core::ManagementRequest as Request;
     use ManagementAction::*;
     let mut state = state.lock().await;
-    let limit = Duration::from_secs(2);
+    let limit = match &action {
+        MqttConfigure { .. } | ConnectionSet { .. } => Duration::from_secs(5),
+        _ => Duration::from_secs(2),
+    };
     let request = match action {
         Capabilities => Request::Capabilities,
         RtcStatus { device_id } => {
@@ -873,23 +968,52 @@ pub async fn manage_tinyspec(
             Request::StartPlantRecorder
         }
         Start => {
-            state
-                .live
-                .manage(Request::PrepareRecorder, limit)
-                .await
-                .map_err(|e| e.to_string())?;
+            if let Err(error) = state.live.manage(Request::PrepareRecorder, limit).await {
+                return Err(state.handle_session_error(&app, error).await);
+            }
             Request::StartRecorder
         }
+        HaMonitorStatus => Request::HaMonitorStatus,
+        HaMonitorConfigure { interval_s } => Request::HaMonitorConfigure(interval_s),
+        HaMonitorSetArmed { armed } => Request::HaMonitorSetArmed(armed),
+        HaLiveStatus => Request::HaLiveStatus,
+        HaLiveSet { enabled } => Request::HaLiveSet(enabled),
+        MqttStatus => Request::MqttStatus,
+        MqttConfigure {
+            broker,
+            port,
+            interval_s,
+            username,
+            password,
+            ca_pem,
+            compact,
+            tls,
+        } => Request::MqttConfigure {
+            broker,
+            port,
+            interval_s,
+            username,
+            password,
+            ca_pem: ca_pem.into_bytes(),
+            compact,
+            tls,
+        },
+        MqttSetEnabled { enabled } => Request::MqttSetEnabled(enabled),
+        MqttSetMode { compact } => Request::MqttSetMode { compact },
+        MqttReset => Request::MqttReset,
+        MqttDiagnostics => Request::MqttDiagnostics,
+        ConnectionStatus => Request::ConnectionStatus,
+        ConnectionSet { link, compact } => Request::ConnectionSet { link, compact },
     };
-    state
-        .live
-        .manage(request, limit)
-        .await
-        .map_err(|e| e.to_string())
+    match state.live.manage(request, limit).await {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => Err(state.handle_session_error(&app, error).await),
+    }
 }
 
 async fn fetch_coherent_spectrum_and_color(
-    live: &mut LiveMeasurement,
+    state: &mut DesktopMeasurement,
+    app: &AppHandle,
     limit: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     use device_core::RuntimeQuery;
@@ -897,11 +1021,19 @@ async fn fetch_coherent_spectrum_and_color(
     let read_u32 = |buf: &[u8], byte_offset: usize| -> u32 {
         u32::from_le_bytes(buf[byte_offset..byte_offset + 4].try_into().unwrap())
     };
-    async fn fetch_color(live: &mut LiveMeasurement, limit: Duration) -> Result<Vec<u8>, String> {
-        let bytes = live
+    async fn fetch_color(
+        state: &mut DesktopMeasurement,
+        app: &AppHandle,
+        limit: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let bytes = match state
+            .live
             .query_runtime(RuntimeQuery::SensorCache, Some(5), limit)
             .await
-            .map_err(|error| error.to_string())?;
+        {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(state.handle_session_error(app, error).await),
+        };
         if bytes.len() != 96 {
             return Err(format!(
                 "Invalid color cache response length ({})",
@@ -910,11 +1042,19 @@ async fn fetch_coherent_spectrum_and_color(
         }
         Ok(bytes)
     }
-    async fn fetch_spec(live: &mut LiveMeasurement, limit: Duration) -> Result<Vec<u8>, String> {
-        let bytes = live
+    async fn fetch_spec(
+        state: &mut DesktopMeasurement,
+        app: &AppHandle,
+        limit: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let bytes = match state
+            .live
             .query_runtime(RuntimeQuery::Spectrum, None, limit)
             .await
-            .map_err(|error| error.to_string())?;
+        {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(state.handle_session_error(app, error).await),
+        };
         if bytes.len() != 964 {
             return Err(format!(
                 "Invalid instrument spectrum response length ({})",
@@ -927,23 +1067,23 @@ async fn fetch_coherent_spectrum_and_color(
     // Fetch the small 96-byte color frame FIRST, then the 964-byte spectrum (which
     // snapshots on chunk 0 over BLE/USB/Wi-Fi). This keeps both snapshots within one
     // round-trip instead of spanning the multi-chunk spectrum transfer (~200-400 ms on BLE).
-    let mut color = fetch_color(live, limit).await?;
-    let mut spec = fetch_spec(live, limit).await?;
+    let mut color = fetch_color(state, app, limit).await?;
+    let mut spec = fetch_spec(state, app, limit).await?;
     for _ in 0..2 {
         let color_ts = read_u32(&color, 4);
         let spec_ts = read_u32(&spec, 96);
         if color_ts == spec_ts {
             return Ok((spec, color));
         }
-        color = fetch_color(live, limit).await?;
+        color = fetch_color(state, app, limit).await?;
         if read_u32(&color, 4) == spec_ts {
             return Ok((spec, color));
         }
-        spec = fetch_spec(live, limit).await?;
+        spec = fetch_spec(state, app, limit).await?;
     }
     let spec_ts = read_u32(&spec, 96);
     if read_u32(&color, 4) != spec_ts {
-        if let Ok(post_color) = fetch_color(live, limit).await {
+        if let Ok(post_color) = fetch_color(state, app, limit).await {
             if read_u32(&post_color, 4) == spec_ts {
                 return Ok((spec, post_color));
             }
@@ -977,6 +1117,7 @@ pub struct BlueLightReading {
 
 #[tauri::command]
 pub async fn read_blue_light_screening(
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<BlueLightReading, String> {
     use measurement_service::{
@@ -987,7 +1128,7 @@ pub async fn read_blue_light_screening(
     let limit = Duration::from_secs(3);
     let (spec_bytes, color_bytes) = {
         let mut guard = state.lock().await;
-        fetch_coherent_spectrum_and_color(&mut guard.live, limit).await?
+        fetch_coherent_spectrum_and_color(&mut guard, &app, limit).await?
     };
     let read_u32 = |buf: &[u8], byte_offset: usize| -> u32 {
         u32::from_le_bytes(buf[byte_offset..byte_offset + 4].try_into().unwrap())
@@ -1152,6 +1293,7 @@ mod ir_protocol_tests {
 #[tauri::command]
 pub async fn read_ir_detection(
     reset_mode: Option<String>,
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<IrDetectionSnapshot, String> {
     use device_core::RuntimeQuery;
@@ -1185,7 +1327,7 @@ pub async fn read_ir_detection(
             {
                 guard.ir_high_speed_supported = Some(false);
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(guard.handle_session_error(&app, error).await),
         }
     }
     if guard
@@ -1194,9 +1336,16 @@ pub async fn read_ir_detection(
     {
         guard.ir_legacy_window_at = Some(Instant::now());
         // Older firmware only supports the ordinary spectral cache.
-        let _ = guard
+        if let Err(error) = guard
             .request_sampling_window(1, 20, Duration::from_secs(1))
-            .await;
+            .await
+        {
+            if device_core::is_remote_revoked_error(error.as_ref())
+                || device_core::is_link_lost_error(error.as_ref())
+            {
+                return Err(guard.handle_session_error(&app, error).await);
+            }
+        }
     }
     match reset_mode.as_deref() {
         Some("all") => {
@@ -1226,6 +1375,12 @@ pub async fn read_ir_detection(
             let app_continuous = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
             (Some(device_now), (app_continuous & SENSOR_NEED_IR) != 0)
         }
+        Err(error)
+            if device_core::is_remote_revoked_error(error.as_ref())
+                || device_core::is_link_lost_error(error.as_ref()) =>
+        {
+            return Err(guard.handle_session_error(&app, error).await);
+        }
         _ => (None, false),
     };
 
@@ -1235,6 +1390,12 @@ pub async fn read_ir_detection(
         .await
     {
         Ok(raw) => raw,
+        Err(error)
+            if device_core::is_remote_revoked_error(error.as_ref())
+                || device_core::is_link_lost_error(error.as_ref()) =>
+        {
+            return Err(guard.handle_session_error(&app, error).await);
+        }
         Err(_) if device_ir_exclusive => {
             let last = guard.ir_last_reading.clone();
             return Ok(IrDetectionSnapshot {
@@ -1256,7 +1417,7 @@ pub async fn read_ir_detection(
                 history: last.map_or_else(Vec::new, |r| r.history),
             });
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(guard.handle_session_error(&app, error).await),
     };
     if raw.len() != 96 {
         return Err(format!("Invalid raw spectral frame length ({})", raw.len()));
@@ -1386,6 +1547,7 @@ pub struct GlassMeasurementSnapshot {
 #[tauri::command]
 pub async fn read_glass_measurement(
     action: Option<String>,
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<GlassMeasurementSnapshot, String> {
     use device_core::RuntimeQuery;
@@ -1426,12 +1588,21 @@ pub async fn read_glass_measurement(
     let (spec_bytes, color_bytes, uv_bytes, ref_timestamp_ms) = {
         let mut guard = state.lock().await;
         let ref_ts = guard.glass_reference.as_ref().map(|r| r.timestamp_ms);
-        let (spec, color) = fetch_coherent_spectrum_and_color(&mut guard.live, limit).await?;
-        let uv = guard
+        let (spec, color) = fetch_coherent_spectrum_and_color(&mut guard, &app, limit).await?;
+        let uv = match guard
             .live
             .query_runtime(RuntimeQuery::SensorCache, Some(2), Duration::from_secs(1))
             .await
-            .ok();
+        {
+            Ok(bytes) => Some(bytes),
+            Err(error)
+                if device_core::is_remote_revoked_error(error.as_ref())
+                    || device_core::is_link_lost_error(error.as_ref()) =>
+            {
+                return Err(guard.handle_session_error(&app, error).await);
+            }
+            Err(_) => None,
+        };
         (spec, color, uv, ref_ts)
     };
 

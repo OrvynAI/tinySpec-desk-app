@@ -36,6 +36,19 @@ pnpm --filter @xanjee/desktop tauri build --debug --bundles app
 
 Runtime API 1.50 及以上支持最多三个保存 Wi-Fi 网络。在「设备设置与记录」中读取、添加或移除网络，并请求仪器按优先顺序连接。密码仅用于提交到仪器，不保存在 Studio 本地配置中。
 
+### macOS 安装包
+
+每次桌面发行提供独立的 Apple Silicon（ARM64）和 Intel（x64）DMG，以及 Windows x64 安装包。在 macOS 上从仓库根目录执行：
+
+```sh
+pnpm install --frozen-lockfile
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+APPLE_SIGNING_IDENTITY=- pnpm --filter @xanjee/desktop tauri build --target aarch64-apple-darwin --bundles dmg
+APPLE_SIGNING_IDENTITY=- pnpm --filter @xanjee/desktop tauri build --target x86_64-apple-darwin --bundles dmg
+```
+
+两个 DMG 分别位于 `target/aarch64-apple-darwin/release/bundle/dmg/` 和 `target/x86_64-apple-darwin/release/bundle/dmg/`。签名检查、安装验收和三仓上传步骤见 [发行版与安装包](AGENTS.md#发行版与安装包)。
+
 ### Windows x64 安装包
 
 在 Windows 上安装 Microsoft C++ Build Tools（含 Windows SDK）、Rust stable、Node.js 和 pnpm 后，在仓库根目录运行：
@@ -60,3 +73,9 @@ XWIN_ARCH=x86_64 pnpm --filter @xanjee/desktop tauri build --runner cargo-xwin -
 本项目采用 [MIT License](LICENSE)。第三方色度数据遵循其原有的 [BSD-3-Clause 许可证](apps/desktop/public/colour-data-license.txt)。
 
 公开源码：[GitHub](https://github.com/OrvynAI/tinySpec-desk-app) · [Gitee](https://gitee.com/orvyn/tinyspec-desk-app)。
+
+## 新版蓝牙高速升级
+
+现有更新页自动适配IAP 0.3.1的Runtime高速通道和r90 ble-v2的App高速通道，保留旧固件兼容入口。macOS原生Rust实板验证：343 KB App约14.3秒、1.57 MB Runtime约60.2秒（传输、校验与等待重启），随后已核对启动状态。使用与实际布局及RAM配对的SDK/统一固件包。源码实现与实测范围见[BLE高速升级](docs/compatibility/tinyspec-ble-fast-update.md)；安装包发行独立管理。
+
+Runtime r91 起可在更新页直接选择处于蓝牙页的仪器，自动进入IAP、重连更新并通过蓝牙核验Runtime启动，全程无需USB通信；需选择配套r91或更新的固件包。原生实板完整闭环约73.9秒（1.58 MB Runtime），详见上述兼容记录。

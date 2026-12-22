@@ -528,7 +528,7 @@ onUnmounted(stopPolling)
         <details v-if="tableRows.length" class="data-disclosure">
           <summary>
             <span>{{ copy.glass.tableTitle }} ({{ tableRows.length }} {{ copy.spectrum.sampleCountUnit }})</span>
-            <ChevronRight :size="14" aria-hidden="true" />
+            <ChevronRight :size="14" class="disclosure-chevron" aria-hidden="true" />
           </summary>
           <div class="table-scroll">
             <table class="data-table">
@@ -674,6 +674,14 @@ onUnmounted(stopPolling)
   height: 3px;
   border-radius: 2px;
   background: linear-gradient(90deg, #7c3aed, #2563eb, #10b981, #eab308, #ef4444);
+}
+
+.disclosure-chevron {
+  transition: transform 0.15s ease;
+}
+
+.data-disclosure[open] .disclosure-chevron {
+  transform: rotate(90deg);
 }
 
 @media (max-width: 1100px) {

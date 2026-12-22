@@ -3,7 +3,7 @@ use device_core::{RuntimeQuery, RuntimeTransport};
 use reqwest::Client;
 use serde::Deserialize;
 use std::{net::Ipv4Addr, time::Duration};
-use tauri::State;
+use tauri::{AppHandle, State};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,16 +63,19 @@ pub async fn query_device(
     query: Query,
     wifi_ip: Option<Ipv4Addr>,
     wifi: State<'_, Client>,
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<Vec<u8>, String> {
     let (operation, argument) = query.operation();
     let Some(ip) = wifi_ip else {
-        return state
-            .lock()
-            .await
+        let mut guard = state.lock().await;
+        return match guard
             .query_runtime(operation, argument, Duration::from_secs(4))
             .await
-            .map_err(|error| error.to_string());
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => Err(guard.handle_session_error(&app, error).await),
+        };
     };
     wifi_query(&wifi, ip, operation, argument).await
 }
@@ -80,23 +83,28 @@ pub async fn query_device(
 #[tauri::command]
 pub async fn set_device_page(
     page: u8,
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<Vec<u8>, String> {
-    if page >= 13 {
+    if page >= 13 && page != 0xfd && page != 0xfe {
         return Err("Invalid instrument page".into());
     }
     let mut state = state.lock().await;
     let limit = Duration::from_secs(3);
-    state
+    match state
         .query_runtime(RuntimeQuery::RemotePage, Some(page), limit)
         .await
-        .map_err(|error| error.to_string())
+    {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => Err(state.handle_session_error(&app, error).await),
+    }
 }
 
 #[tauri::command]
 pub async fn request_sampling_window(
     mask: u8,
     duration_100ms: u8,
+    app: AppHandle,
     state: State<'_, MeasurementState>,
 ) -> Result<(), String> {
     if mask == 0 || (mask & !0x1f) != 0 || duration_100ms > 50 {
@@ -104,10 +112,13 @@ pub async fn request_sampling_window(
     }
     let mut state = state.lock().await;
     let limit = Duration::from_secs(2);
-    state
+    match state
         .request_sampling_window(mask, duration_100ms, limit)
         .await
-        .map_err(|error| error.to_string())
+    {
+        Ok(()) => Ok(()),
+        Err(error) => Err(state.handle_session_error(&app, error).await),
+    }
 }
 
 pub async fn wifi_query(

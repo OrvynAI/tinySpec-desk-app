@@ -18,7 +18,7 @@ function load(file, modules) {
 }
 
 const { decodeRtcStatus, decodeRtcTimezone, RTC_SOURCE } = load('services/desktop.ts', {
-  '@tauri-apps/api/core': {}, '@tauri-apps/api/event': {},
+  '@tauri-apps/api/core': {}, '@tauri-apps/api/event': {}, '@tauri-apps/api/webview': {},
 })
 assert.equal(RTC_SOURCE.BOOT_NTP, 16)
 assert.equal(RTC_SOURCE.APP_BOOT_SCREEN, 32)
@@ -48,7 +48,7 @@ function status(valid, sources = 7, interval = 3600) {
 }
 assert.equal(decodeRtcStatus(new DataView(new ArrayBuffer(0))), null)
 assert.throws(() => decodeRtcStatus(new DataView(new ArrayBuffer(55))))
-assert.equal(decodeRtcStatus(status(false)).estimatedErrorMs, null)
+assert.equal(decodeRtcStatus(status(false)).valid, false)
 const unknownVersion = status(true)
 unknownVersion.setUint32(0, 2, true)
 assert.throws(() => decodeRtcStatus(unknownVersion))
@@ -59,8 +59,7 @@ const fixture = fs.readFileSync(root + '/../../tests/fixtures/protocol/tinyspec-
 const sharedStatus = new DataView(fixture.buffer, fixture.byteOffset, fixture.byteLength)
 assert.deepEqual(decodeRtcStatus(sharedStatus), {
   valid: true, sources: 7, interval: 3600, utcMs: reference + 1000,
-  lastSyncMs: reference, offsetMs: -23, driftPpm: -101, estimatedErrorMs: 45,
-  samples: 3, source: 2,
+  lastSyncMs: reference, offsetMs: -23, source: 2,
 })
 
 let now = 1000

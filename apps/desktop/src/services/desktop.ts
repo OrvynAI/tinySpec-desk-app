@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview'
 
 export interface DeviceCandidate {
   id: string
@@ -42,6 +43,24 @@ export type ManagementAction =
   | { action: 'readPage'; batch: number; row: number; secondHalf: boolean }
   | { action: 'plantReadPage'; deviceId: string; serial: string; batch: number; row: number }
   | { action: 'startPlantRecording'; deviceId: string; serial: string }
+  | { action: 'haMonitorStatus' | 'haLiveStatus' | 'mqttStatus' | 'mqttReset' | 'mqttDiagnostics' | 'connectionStatus' }
+  | { action: 'haMonitorConfigure'; intervalS: number }
+  | { action: 'haMonitorSetArmed'; armed: boolean }
+  | { action: 'haLiveSet'; enabled: boolean }
+  | {
+      action: 'mqttConfigure'
+      broker: string
+      port: number
+      intervalS: number
+      username: string
+      password: string
+      caPem?: string
+      compact: boolean
+      tls?: boolean
+    }
+  | { action: 'mqttSetEnabled'; enabled: boolean }
+  | { action: 'mqttSetMode'; compact: boolean }
+  | { action: 'connectionSet'; link: number; compact: boolean }
 
 export interface LiveSpectrum {
   timestampMs: number
@@ -143,6 +162,12 @@ export type RuntimeQueryKind =
   | 'usb'
   | 'key'
 
+export interface ReleaseLayoutSummary {
+  layout: string
+  bootProfileId: number
+  packageBytes: number
+}
+
 export interface SdkRelease {
   tag: string
   name: string | null
@@ -157,13 +182,17 @@ export interface SdkRelease {
   profile: number
   packageBytes: number
   packageSha256: string
+  layouts?: ReleaseLayoutSummary[]
 }
+
+export type FlashLayout = 'legacy' | 'ble-v2' | 'unknown'
 
 export interface UsbUpdateTarget {
   path: string
   usbSerial: string | null
   deviceSerial: string | null
   mode: 'runtime' | 'iap' | 'unknown'
+  layout: FlashLayout
   version: string | null
   bootProfileId: number | null
   apiVersion: number | null
@@ -178,7 +207,26 @@ export interface UsbUpdateTarget {
   inUseBySession: boolean
 }
 
+export interface BleIapTarget {
+  id: string
+  name: string
+  mode: 'runtime' | 'iap'
+}
+
+export interface ConnectedFirmwareInfo {
+  mode: 'runtime' | 'iap' | 'unknown'
+  layout: 'legacy' | 'ble-v2' | 'unknown'
+  runtimeVersion: string | null
+  bootProfileId: number | null
+  apiVersion: number | null
+  ramBase: number | null
+  appValid: boolean | null
+  appRunning: boolean | null
+  appVersion: number | null
+}
+
 export interface RuntimeInstallResult {
+  layout: string
   runtimeVersion: string
   apiVersion: number
   ramBase: number
@@ -186,8 +234,18 @@ export interface RuntimeInstallResult {
   appPreserved: boolean
 }
 
+export interface BleRuntimeInstallResult {
+  layout: string
+  runtimeVersion: string
+  bytes: number
+  bootIndicationReceived: boolean
+  runtimeStarted: boolean
+  appValid: boolean
+  appRunning: boolean
+}
+
 export interface FirmwareUpdateProgress {
-  transport: 'USB' | 'Wi-Fi' | 'BLE'
+  transport: 'USB' | 'Wi-Fi' | 'BLE' | 'BLE-IAP'
   target: 'runtime' | 'app'
   stage: 'verifying' | 'downloading' | 'enteringIap' | 'erasing' | 'writing' | 'committing' | 'restarting'
   sentBytes: number
@@ -198,6 +256,33 @@ export interface RepositoryStatus {
   name: string
   release: SdkRelease | null
   error: string | null
+}
+
+export interface LocalPackageVariantInfo {
+  layout: string
+  release: SdkRelease
+  runtimeBytes: number | null
+  hasRuntimeBinary: boolean
+  hasAppBinary: boolean
+  compatibleBootProfiles: number[]
+  legacyIdentityProfiles: Record<string, number>
+  ramBase: number
+}
+
+export interface LocalSdkPackageInfo {
+  fileName: string
+  archiveFormat: 'zip' | 'tar.gz' | 'tar' | 'folder'
+  packageKind: 'sdk' | 'bundle'
+  detectedRoot: string
+  release: SdkRelease
+  runtimeBytes: number | null
+  hasRuntimeBinary: boolean
+  hasAppBinary: boolean
+  checksumsVerified: boolean
+  compatibleBootProfiles: number[]
+  legacyIdentityProfiles: Record<string, number>
+  ramBase: number
+  variants: LocalPackageVariantInfo[]
 }
 
 export interface QualityCacheData {
@@ -460,6 +545,8 @@ export const SAMPLING_MASK = {
 
 export const connectTinySpec = (id: string) => invoke<ConnectedDevice>('connect_tinyspec', { id })
 export const disconnectTinySpec = () => invoke<void>('disconnect_tinyspec')
+export const DEVICE_PAGE_RELEASE = 0xfd
+export const DEVICE_PAGE_STANDBY = 0xfe
 export const setDevicePage = (page: number) => invoke<number[]>('set_device_page', { page })
 export const requestSamplingWindow = (mask: number, duration100ms: number) =>
   invoke<void>('request_sampling_window', { mask, duration100ms })
@@ -474,13 +561,94 @@ export const readIrDetection = (resetMode?: 'all' | 'peak') =>
 export const checkSdkReleases = () => invoke<RepositoryStatus[]>('check_sdk_releases')
 
 export const openSdkReleases = (source: string) => invoke<void>('open_sdk_releases', { source })
+export const openSdkArchiveDownload = (source: string, tag?: string | null) =>
+  invoke<void>('open_sdk_archive_download', { source, tag: tag ?? null })
+export const importLocalSdkPackage = (fileName: string, bytes: Uint8Array) =>
+  invoke<LocalSdkPackageInfo>('import_local_sdk_package', bytes, {
+    headers: { 'x-file-name': encodeURIComponent(fileName) },
+  })
+export const importLocalSdkPaths = (paths: string[]) =>
+  invoke<LocalSdkPackageInfo>('import_local_sdk_paths', { paths })
+export const getLocalSdkPackage = () =>
+  isTauri() ? invoke<LocalSdkPackageInfo | null>('get_local_sdk_package') : Promise.resolve(null)
+export const clearLocalSdkPackage = () => invoke<void>('clear_local_sdk_package')
+
+export async function onNativeFileDrop(
+  handler: (event: DragDropEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {}
+  return getCurrentWebview().onDragDropEvent(event => handler(event.payload))
+}
+
+const LOCAL_SDK_FOLDER_TARGETS = [
+  'sdk.json',
+  'SHA256SUMS.json',
+  'firmware/runtime-build.json',
+  'firmware/app-package.json',
+  'firmware/tinyspec_runtime.bin',
+  'firmware/hello.xapp',
+  'firmware/legacy/runtime-build.json',
+  'firmware/legacy/app-package.json',
+  'firmware/legacy/tinyspec_runtime.bin',
+  'firmware/legacy/hello.xapp',
+  'firmware/ble-v2/runtime-build.json',
+  'firmware/ble-v2/app-package.json',
+  'firmware/ble-v2/tinyspec_runtime.bin',
+  'firmware/ble-v2/hello.xapp',
+]
+
+export function isLocalSdkTargetPath(relativePath: string): boolean {
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '')
+  if (!normalized || normalized.startsWith('__MACOSX/')) return false
+  const base = normalized.split('/').pop() ?? ''
+  if (base.startsWith('._')) return false
+  return LOCAL_SDK_FOLDER_TARGETS.some(
+    suffix => normalized === suffix || normalized.endsWith(`/${suffix}`),
+  )
+}
+
+export function packLocalSdkFolderBundle(entries: { path: string; bytes: Uint8Array }[]): Uint8Array {
+  const encoder = new TextEncoder()
+  const encoded = entries.map(entry => ({
+    pathBytes: encoder.encode(entry.path),
+    dataBytes: entry.bytes,
+  }))
+  let total = 8 + 4
+  for (const item of encoded) {
+    total += 4 + item.pathBytes.byteLength + 4 + item.dataBytes.byteLength
+  }
+  const out = new Uint8Array(total)
+  const view = new DataView(out.buffer)
+  out.set(encoder.encode('XSDKBUN1'), 0)
+  view.setUint32(8, encoded.length, true)
+  let offset = 12
+  for (const item of encoded) {
+    view.setUint32(offset, item.pathBytes.byteLength, true)
+    offset += 4
+    out.set(item.pathBytes, offset)
+    offset += item.pathBytes.byteLength
+    view.setUint32(offset, item.dataBytes.byteLength, true)
+    offset += 4
+    out.set(item.dataBytes, offset)
+    offset += item.dataBytes.byteLength
+  }
+  return out
+}
+
 export const listUsbUpdateTargets = () => invoke<UsbUpdateTarget[]>('list_usb_update_targets')
+export const listBleIapTargets = () => invoke<BleIapTarget[]>('list_ble_iap_targets')
 export const installSdkRuntimeUsb = (payload: {
   source: string
   sdkTag: string
   runtimeSha256: string
   usbPath: string
 }) => invoke<RuntimeInstallResult>('install_sdk_runtime_usb', payload)
+export const installSdkRuntimeBleIap = (payload: {
+  source: string
+  sdkTag: string
+  runtimeSha256: string
+  bleIapId: string
+}) => invoke<BleRuntimeInstallResult>('install_sdk_runtime_ble_iap', payload)
 export const installSdkAppUsb = (payload: {
   source: string
   sdkTag: string
@@ -507,6 +675,18 @@ export async function onFirmwareUpdateProgress(
   return listen<FirmwareUpdateProgress>('firmware-update-progress', event => handler(event.payload))
 }
 
+export interface ConnectionLostEvent {
+  reason: 'lost' | 'revoked' | 'released'
+  message: string
+}
+
+export async function onInstrumentConnectionLost(
+  handler: (event: ConnectionLostEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {}
+  return listen<ConnectionLostEvent>('instrument-connection-lost', event => handler(event.payload))
+}
+
 export async function requestManagement(action: ManagementAction): Promise<DataView> {
   const bytes = await invoke<number[]>('manage_tinyspec', { action })
   return new DataView(Uint8Array.from(bytes).buffer)
@@ -528,9 +708,6 @@ export interface RtcStatus {
   utcMs: number
   lastSyncMs: number
   offsetMs: number | null
-  driftPpm: number
-  estimatedErrorMs: number | null
-  samples: number
   source: number
 }
 
@@ -543,8 +720,7 @@ export function decodeRtcStatus(data: DataView): RtcStatus | null {
     valid: word(4) === 1, sources: word(8), interval: word(12),
     utcMs: time(16), lastSyncMs: time(24),
     offsetMs: data.getBigInt64(32, true) === -(1n << 63n) ? null : time(32),
-    driftPpm: data.getInt32(40, true), estimatedErrorMs: word(44) === 0xffffffff ? null : word(44),
-    samples: word(48), source: word(52),
+    source: word(52),
   }
 }
 
@@ -607,6 +783,101 @@ export async function queryDeviceRaw(
 export function decodeWords(data: DataView, count: number): number[] {
   if (data.byteLength < count * 4) throw new Error('Invalid response length')
   return Array.from({ length: count }, (_, index) => data.getUint32(index * 4, true))
+}
+
+function decodeAsciiCString(data: DataView, start: number, end: number): string | null {
+  if (data.byteLength < end) return null
+  const chars: string[] = []
+  for (let offset = start; offset < end; offset++) {
+    const byte = data.getUint8(offset)
+    if (byte === 0) break
+    if (byte < 0x20 || byte > 0x7e) return null
+    chars.push(String.fromCharCode(byte))
+  }
+  return chars.length ? chars.join('') : null
+}
+
+export function decodeConnectedFirmwareInfo(
+  runtime: DataView | null,
+  identity: DataView | null,
+  app: DataView | null,
+): ConnectedFirmwareInfo {
+  let mode: ConnectedFirmwareInfo['mode'] = 'unknown'
+  let layout: ConnectedFirmwareInfo['layout'] = 'unknown'
+  let runtimeVersion: string | null = null
+  let bootProfileId: number | null = null
+  let apiVersion: number | null = null
+  let ramBase: number | null = null
+  let appValid: boolean | null = null
+  let appRunning: boolean | null = null
+  let appVersion: number | null = null
+
+  if (runtime && runtime.byteLength === 60 && runtime.getUint8(0) === 1) {
+    const modeByte = runtime.getUint8(1)
+    mode = modeByte === 1 ? 'iap' : modeByte === 2 ? 'runtime' : 'unknown'
+    runtimeVersion = decodeAsciiCString(runtime, 28, 60)
+
+    if (identity && identity.byteLength === 44) {
+      bootProfileId = identity.getUint32(8, true)
+      const runtimeRegion = identity.getUint32(24, true)
+      const appOffset = identity.getUint32(28, true)
+      const appRegion = identity.getUint32(32, true)
+      apiVersion = identity.getUint32(36, true)
+      ramBase = identity.getUint32(40, true)
+
+      const iapAddr = modeByte === 1 ? runtime.getUint32(4, true) : runtime.getUint32(12, true)
+      const iapSize = modeByte === 1 ? runtime.getUint32(8, true) : runtime.getUint32(16, true)
+      const runtimeAddr = modeByte === 1 ? runtime.getUint32(12, true) : runtime.getUint32(4, true)
+      if (iapAddr === 0x10000) {
+        if (
+          iapSize === 0x70000
+          && runtimeAddr === 0x90000
+          && runtimeRegion === 0x200000
+          && appOffset === 0x200000
+          && appRegion === 0x170000
+        ) {
+          layout = 'ble-v2'
+        } else if (
+          iapSize === 0x30000
+          && runtimeAddr === 0x60000
+          && runtimeRegion === 0x180000
+          && appOffset === 0x180000
+          && appRegion === 0x220000
+        ) {
+          layout = 'legacy'
+        }
+      }
+    }
+  } else if (identity && identity.byteLength === 44) {
+    bootProfileId = identity.getUint32(8, true)
+    apiVersion = identity.getUint32(36, true)
+    ramBase = identity.getUint32(40, true)
+  }
+
+  if (app && app.byteLength === 28) {
+    appValid = app.getUint8(0) !== 0
+    appRunning = app.getUint8(1) !== 0
+    appVersion = appValid ? app.getUint32(16, true) : null
+  }
+
+  return {
+    mode,
+    layout,
+    runtimeVersion,
+    bootProfileId,
+    apiVersion,
+    ramBase,
+    appValid,
+    appRunning,
+    appVersion,
+  }
+}
+
+export async function inspectConnectedFirmware(): Promise<ConnectedFirmwareInfo> {
+  const runtime = await queryDeviceRaw('runtime').catch(() => null)
+  const identity = await queryDeviceRaw('identity').catch(() => null)
+  const app = await queryDeviceRaw('app').catch(() => null)
+  return decodeConnectedFirmwareInfo(runtime, identity, app)
 }
 
 export function decodeQualityCache(data: DataView): QualityCacheData {
@@ -853,4 +1124,219 @@ export function downloadTextFile(filename: string, content: string, mimeType: st
   link.download = filename
   link.click()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export type HaDataMode = 'compact' | 'full'
+export type ConnectionLink = 'off' | 'ble' | 'mqtt'
+
+export interface HaMonitorStatus {
+  intervalS: number
+  armed: boolean
+}
+
+export interface HaLiveStatus {
+  enabled: boolean
+}
+
+export interface MqttStatus {
+  version: number
+  enabled: boolean
+  connected: boolean
+  passwordSaved: boolean
+  caSaved: boolean
+  mode: HaDataMode
+  tls: boolean
+  broker: string
+  port: number
+  intervalS: number
+}
+
+export interface MqttDiagnostics {
+  tlsError: number
+  tlsStack: number
+  certificateVerifyFlags: number
+  workerStage: number
+}
+
+export interface ConnectionStatus {
+  version: number
+  mqtt: MqttStatus
+  wifi: {
+    available: boolean
+    mode: number
+    connected: boolean
+    hasIp: boolean
+    ip: string
+    rssiDbm: number | null
+    reason: number | null
+  }
+  ble: {
+    ready: boolean
+    advertising: boolean
+    connected: boolean
+    bthomeEnabled: boolean | null
+  }
+  deviceMs: number
+}
+
+export interface ConnectionSetResult {
+  accepted: boolean
+  link: ConnectionLink
+  mode: HaDataMode
+  reconnectRequired: boolean
+}
+
+export function decodeHaMonitorStatus(view: DataView): HaMonitorStatus {
+  if (view.byteLength !== 3) throw new Error('Invalid HA monitor status response')
+  return {
+    intervalS: view.getUint16(0, true),
+    armed: view.getUint8(2) === 1,
+  }
+}
+
+export function decodeHaLiveStatus(view: DataView): HaLiveStatus {
+  if (view.byteLength !== 1) throw new Error('Invalid HA live status response')
+  return { enabled: view.getUint8(0) === 1 }
+}
+
+export function decodeMqttStatus(view: DataView, offset = 0): MqttStatus {
+  if (view.byteLength < offset + 72) {
+    throw new Error('Unsupported MQTT configuration response')
+  }
+  const version = view.getUint8(offset)
+  if (version !== 2 && version !== 3) {
+    throw new Error('Unsupported MQTT configuration response')
+  }
+  const flags = view.getUint8(offset + 3)
+  const validFlags = version === 3 ? 15 : 7
+  if ((flags & ~validFlags) !== 0) {
+    throw new Error('Unsupported MQTT configuration response')
+  }
+  const hostBytes = new Uint8Array(view.buffer, view.byteOffset + offset + 8, 64)
+  const nul = hostBytes.indexOf(0)
+  const broker = new TextDecoder('ascii').decode(nul >= 0 ? hostBytes.subarray(0, nul) : hostBytes)
+  return {
+    version,
+    enabled: view.getUint8(offset + 1) === 1,
+    connected: view.getUint8(offset + 2) === 1,
+    passwordSaved: Boolean(flags & 1),
+    caSaved: Boolean(flags & 2),
+    mode: flags & 4 ? 'compact' : 'full',
+    tls: (flags & 8) === 0,
+    broker,
+    port: view.getUint16(offset + 4, true),
+    intervalS: view.getUint16(offset + 6, true),
+  }
+}
+
+export function decodeMqttDiagnostics(view: DataView): MqttDiagnostics {
+  if (view.byteLength !== 16) throw new Error('Invalid MQTT diagnostics response')
+  return {
+    tlsError: view.getInt32(0, true),
+    tlsStack: view.getInt32(4, true),
+    certificateVerifyFlags: view.getInt32(8, true),
+    workerStage: view.getInt32(12, true),
+  }
+}
+
+export function decodeConnectionStatus(view: DataView): ConnectionStatus {
+  if (view.byteLength !== 96 || view.getUint8(72) !== 1) {
+    throw new Error('Unsupported connection status response')
+  }
+  const mqtt = decodeMqttStatus(view, 0)
+  const avail = view.getUint8(73)
+  const wifiOk = Boolean(avail & 1)
+  const bleOk = Boolean(avail & 2)
+  const liveOk = Boolean(avail & 4)
+  const wifiFlags = view.getUint8(75)
+  const bleFlags = view.getUint8(76)
+  const ip = `${view.getUint8(80)}.${view.getUint8(81)}.${view.getUint8(82)}.${view.getUint8(83)}`
+  return {
+    version: 1,
+    mqtt,
+    wifi: {
+      available: wifiOk,
+      mode: view.getUint8(74),
+      connected: Boolean(wifiFlags & 1),
+      hasIp: Boolean(wifiFlags & 2),
+      ip,
+      rssiDbm: wifiOk ? view.getInt32(84, true) : null,
+      reason: wifiOk ? view.getInt32(88, true) : null,
+    },
+    ble: {
+      ready: bleOk && Boolean(bleFlags & 1),
+      advertising: bleOk && Boolean(bleFlags & 2),
+      connected: bleOk && Boolean(bleFlags & 4),
+      bthomeEnabled: liveOk ? view.getUint8(77) === 1 : null,
+    },
+    deviceMs: view.getUint32(92, true),
+  }
+}
+
+export async function readHaMonitorStatus(): Promise<HaMonitorStatus> {
+  return decodeHaMonitorStatus(await requestManagement({ action: 'haMonitorStatus' }))
+}
+
+export async function configureHaMonitor(intervalS: number): Promise<HaMonitorStatus> {
+  return decodeHaMonitorStatus(await requestManagement({ action: 'haMonitorConfigure', intervalS }))
+}
+
+export async function setHaMonitorArmed(armed: boolean): Promise<HaMonitorStatus> {
+  return decodeHaMonitorStatus(await requestManagement({ action: 'haMonitorSetArmed', armed }))
+}
+
+export async function readHaLiveStatus(): Promise<HaLiveStatus> {
+  return decodeHaLiveStatus(await requestManagement({ action: 'haLiveStatus' }))
+}
+
+export async function setHaLiveEnabled(enabled: boolean): Promise<HaLiveStatus> {
+  return decodeHaLiveStatus(await requestManagement({ action: 'haLiveSet', enabled }))
+}
+
+export async function readMqttStatus(): Promise<MqttStatus> {
+  return decodeMqttStatus(await requestManagement({ action: 'mqttStatus' }))
+}
+
+export async function configureMqtt(params: {
+  broker: string
+  port: number
+  intervalS: number
+  username: string
+  password: string
+  caPem?: string
+  compact: boolean
+  tls?: boolean
+}): Promise<MqttStatus> {
+  return decodeMqttStatus(await requestManagement({ action: 'mqttConfigure', ...params }))
+}
+
+export async function setMqttEnabled(enabled: boolean): Promise<MqttStatus> {
+  return decodeMqttStatus(await requestManagement({ action: 'mqttSetEnabled', enabled }))
+}
+
+export async function setMqttMode(compact: boolean): Promise<MqttStatus> {
+  return decodeMqttStatus(await requestManagement({ action: 'mqttSetMode', compact }))
+}
+
+export async function resetMqtt(): Promise<MqttStatus> {
+  return decodeMqttStatus(await requestManagement({ action: 'mqttReset' }))
+}
+
+export async function readMqttDiagnostics(): Promise<MqttDiagnostics> {
+  return decodeMqttDiagnostics(await requestManagement({ action: 'mqttDiagnostics' }))
+}
+
+export async function readConnectionStatus(): Promise<ConnectionStatus> {
+  return decodeConnectionStatus(await requestManagement({ action: 'connectionStatus' }))
+}
+
+export async function setConnectionRoute(link: ConnectionLink, mode: HaDataMode): Promise<ConnectionSetResult> {
+  const linkCode = link === 'off' ? 0 : link === 'ble' ? 1 : 2
+  const view = await requestManagement({ action: 'connectionSet', link: linkCode, compact: mode === 'compact' })
+  return {
+    accepted: view.byteLength >= 1 && view.getUint8(0) === 1,
+    link,
+    mode,
+    reconnectRequired: view.byteLength >= 4 && view.getUint8(3) === 1,
+  }
 }

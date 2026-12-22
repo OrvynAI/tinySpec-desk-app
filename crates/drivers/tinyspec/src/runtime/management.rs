@@ -75,7 +75,10 @@ fn validate_rtc(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
     if word(4) > 1
         || word(8) & !63 != 0
         || !(60..=2_592_000).contains(&word(12))
-        || (word(4) == 1 && (!valid_epoch(time(16)) || !valid_epoch(time(24))))
+        // An install-time anchor can make the clock valid before its first sync.
+        // Zero last-sync time means "never synchronized", independently of validity.
+        || (word(4) == 1 && !valid_epoch(time(16)))
+        || (time(24) != 0 && !valid_epoch(time(24)))
         || !matches!(word(52), 0 | 1 | 2 | 4 | 8)
     {
         return Err(invalid("Invalid RTC status fields"));
@@ -91,6 +94,64 @@ fn validate_rtc_timezone(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
     if !(-720..=840).contains(&offset) {
         return Err(invalid("Invalid RTC timezone offset"));
     }
+    Ok(data)
+}
+
+fn validate_ha_monitor(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
+    if data.len() != 3 {
+        return Err(invalid("Invalid HA monitor response length"));
+    }
+    let interval = u16::from_le_bytes([data[0], data[1]]);
+    if !(15..=3600).contains(&interval) || data[2] > 1 {
+        return Err(invalid("Invalid HA monitor response fields"));
+    }
+    Ok(data)
+}
+
+fn validate_ha_live(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
+    if data.len() != 1 || data[0] > 1 {
+        return Err(invalid("Invalid HA live broadcast response"));
+    }
+    Ok(data)
+}
+
+fn validate_mqtt_status_slice(data: &[u8]) -> Result<(), DeviceError> {
+    if data.len() != 72 {
+        return Err(invalid("Unsupported MQTT configuration response"));
+    }
+    let valid_flags = match data[0] {
+        2 => 7,
+        3 => 15,
+        _ => return Err(invalid("Unsupported MQTT configuration response")),
+    };
+    if data[1] > 1 || data[2] > 1 || (data[3] & !valid_flags) != 0 {
+        return Err(invalid("Unsupported MQTT configuration response"));
+    }
+    Ok(())
+}
+
+fn validate_mqtt_status(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
+    validate_mqtt_status_slice(&data)?;
+    Ok(data)
+}
+
+fn validate_mqtt_diagnostics(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
+    if data.len() != 16 {
+        return Err(invalid("Invalid MQTT diagnostics response"));
+    }
+    Ok(data)
+}
+
+fn validate_connection_status(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
+    if data.len() != 96
+        || data[72] != 1
+        || (data[73] & !7) != 0
+        || (data[76] & !7) != 0
+        || data[77] > 1
+    {
+        return Err(invalid("Unsupported connection status response"));
+    }
+    validate_mqtt_status_slice(&data[..72])?;
     Ok(data)
 }
 
@@ -168,7 +229,11 @@ impl RuntimeSession {
                         | (u32::from(power) << 2)
                         | (u32::from(supports(&self.bitmap, 0x86)) << 3)
                         | uv_flags
-                        | (u32::from(supports(&self.bitmap, 0x8d)) << 6),
+                        | (u32::from(supports(&self.bitmap, 0x8d)) << 6)
+                        | (u32::from(supports(&self.bitmap, 0x8e)) << 7)
+                        | (u32::from(supports(&self.bitmap, 0x8f)) << 8)
+                        | (u32::from(supports(&self.bitmap, 0x90)) << 9)
+                        | (u32::from(supports(&self.bitmap, 0x91)) << 10),
                     if settings { 7 } else { 0 },
                     u32::from(recorder),
                 ]))
@@ -310,6 +375,191 @@ impl RuntimeSession {
                 Ok(Vec::new())
             }
             StartRecorder => self.command(0x82, &[2], limit).await,
+            HaMonitorStatus => {
+                if !supports(&self.bitmap, 0x8e) {
+                    return Err(invalid("HA monitor unavailable"));
+                }
+                validate_ha_monitor(self.command(0x8e, &[], limit).await?)
+            }
+            HaMonitorConfigure(interval_s) => {
+                if !supports(&self.bitmap, 0x8e) {
+                    return Err(invalid("HA monitor unavailable"));
+                }
+                if !(15..=3600).contains(&interval_s) {
+                    return Err(invalid("HA monitor interval must be 15..3600 seconds"));
+                }
+                validate_ha_monitor(
+                    self.command(0x8e, &interval_s.to_le_bytes(), limit).await?,
+                )
+            }
+            HaMonitorSetArmed(armed) => {
+                if !supports(&self.bitmap, 0x8e) {
+                    return Err(invalid("HA monitor unavailable"));
+                }
+                validate_ha_monitor(self.command(0x8e, &[u8::from(armed)], limit).await?)
+            }
+            HaLiveStatus => {
+                if !supports(&self.bitmap, 0x8f) {
+                    return Err(invalid("HA live broadcast unavailable"));
+                }
+                validate_ha_live(self.command(0x8f, &[], limit).await?)
+            }
+            HaLiveSet(enabled) => {
+                if !supports(&self.bitmap, 0x8f) {
+                    return Err(invalid("HA live broadcast unavailable"));
+                }
+                validate_ha_live(self.command(0x8f, &[u8::from(enabled)], limit).await?)
+            }
+            MqttStatus => {
+                if !supports(&self.bitmap, 0x90) {
+                    return Err(invalid("MQTT configuration unavailable"));
+                }
+                validate_mqtt_status(self.command(0x90, &[], limit).await?)
+            }
+            MqttConfigure {
+                broker,
+                port,
+                interval_s,
+                username,
+                password,
+                ca_pem,
+                compact,
+                tls,
+            } => {
+                if !supports(&self.bitmap, 0x90) {
+                    return Err(invalid("MQTT configuration unavailable"));
+                }
+                if broker.is_empty() || port == 0 || !(5..=3600).contains(&interval_s) {
+                    return Err(invalid("Supply broker, port 1..65535 and interval 5..3600"));
+                }
+                if !broker
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                {
+                    return Err(invalid("Broker must be an ASCII hostname or IPv4 address"));
+                }
+                let broker_bytes = broker.as_bytes();
+                let user_bytes = username.as_bytes();
+                let pass_bytes = password.as_bytes();
+                if broker_bytes.len() > 63
+                    || user_bytes.len() > 31
+                    || pass_bytes.len() > 63
+                    || broker_bytes.contains(&0)
+                    || user_bytes.contains(&0)
+                    || pass_bytes.contains(&0)
+                {
+                    return Err(invalid("MQTT field too long or contains NUL"));
+                }
+                if tls
+                    && (ca_pem.is_empty()
+                        || ca_pem.len() > 2047
+                        || !ca_pem
+                            .windows(b"BEGIN CERTIFICATE".len())
+                            .any(|w| w == b"BEGIN CERTIFICATE"))
+                {
+                    return Err(invalid("CA must be PEM bytes, at most 2047 bytes"));
+                }
+                let current = validate_mqtt_status(self.command(0x90, &[], limit).await?)?;
+                if !tls && current[0] < 3 {
+                    return Err(invalid(
+                        "Firmware lacks TCP MQTT support; update Runtime",
+                    ));
+                }
+                let _ = self.command(0x90, &[0x05, 0], limit).await?;
+                for (tag, field) in [(1u8, broker_bytes), (2u8, user_bytes), (3u8, pass_bytes)] {
+                    let mut payload = Vec::with_capacity(1 + field.len());
+                    payload.push(tag);
+                    payload.extend_from_slice(field);
+                    let _ = self.command(0x90, &payload, limit).await?;
+                }
+                let mut port_interval = Vec::with_capacity(5);
+                port_interval.push(0x04);
+                port_interval.extend_from_slice(&port.to_le_bytes());
+                port_interval.extend_from_slice(&interval_s.to_le_bytes());
+                let _ = self.command(0x90, &port_interval, limit).await?;
+                let mut last = self
+                    .command(0x90, &[0x09, u8::from(compact)], limit)
+                    .await?;
+                if current[0] >= 3 {
+                    last = self.command(0x90, &[0x0a, u8::from(tls)], limit).await?;
+                }
+                if tls {
+                    let total = ca_pem.len() as u16;
+                    for (index, chunk) in ca_pem.chunks(95).enumerate() {
+                        let offset = (index * 95) as u16;
+                        let mut payload = Vec::with_capacity(5 + chunk.len());
+                        payload.push(0x07);
+                        payload.extend_from_slice(&total.to_le_bytes());
+                        payload.extend_from_slice(&offset.to_le_bytes());
+                        payload.extend_from_slice(chunk);
+                        last = self.command(0x90, &payload, limit).await?;
+                    }
+                }
+                validate_mqtt_status(last)
+            }
+            MqttSetEnabled(enabled) => {
+                if !supports(&self.bitmap, 0x90) {
+                    return Err(invalid("MQTT configuration unavailable"));
+                }
+                validate_mqtt_status(self.command(0x90, &[0x05, u8::from(enabled)], limit).await?)
+            }
+            MqttSetMode { compact } => {
+                if !supports(&self.bitmap, 0x90) {
+                    return Err(invalid("MQTT configuration unavailable"));
+                }
+                validate_mqtt_status(self.command(0x90, &[0x09, u8::from(compact)], limit).await?)
+            }
+            MqttReset => {
+                if !supports(&self.bitmap, 0x90) {
+                    return Err(invalid("MQTT configuration unavailable"));
+                }
+                validate_mqtt_status(self.command(0x90, &[0x06], limit).await?)
+            }
+            MqttDiagnostics => {
+                if !supports(&self.bitmap, 0x90) {
+                    return Err(invalid("MQTT configuration unavailable"));
+                }
+                validate_mqtt_diagnostics(self.command(0x90, &[0x08], limit).await?)
+            }
+            ConnectionStatus => {
+                if !supports(&self.bitmap, 0x91) {
+                    return Err(invalid("Unified connection status unavailable"));
+                }
+                validate_connection_status(self.command(0x91, &[], limit).await?)
+            }
+            ConnectionSet { link, compact } => {
+                if !supports(&self.bitmap, 0x91)
+                    || !supports(&self.bitmap, 0x90)
+                    || !supports(&self.bitmap, 0x8f)
+                {
+                    return Err(invalid("Unified connection configuration unavailable"));
+                }
+                if link > 2 {
+                    return Err(invalid("Invalid connection link target"));
+                }
+                let before = validate_connection_status(self.command(0x91, &[], limit).await?)?;
+                if link == 2 {
+                    let broker_empty = before[8..72].first().copied().unwrap_or(0) == 0;
+                    let tls = (before[3] & 8) == 0;
+                    let ca_saved = (before[3] & 2) != 0;
+                    if broker_empty || (tls && !ca_saved) {
+                        return Err(invalid("Configure the MQTT broker and CA first"));
+                    }
+                }
+                let _ = self.command(0x90, &[0x05, 0], limit).await?;
+                let _ = self
+                    .command(0x90, &[0x09, u8::from(compact)], limit)
+                    .await?;
+                let _ = self
+                    .command(0x8f, &[u8::from(link == 1 && compact)], limit)
+                    .await?;
+                if link == 2 {
+                    let _ = self.command(0x90, &[0x05, 1], limit).await?;
+                }
+                let target_page = if link == 1 { 6u8 } else { 0u8 };
+                let _ = self.command(0x68, &[target_page], limit).await?;
+                Ok(vec![1, link, u8::from(compact), 1])
+            }
             ReadWifiProfiles => {
                 if let Some(ssids) = self.link.list_saved_wifi_http(limit).await? {
                     return Ok(encode_wifi_profiles(&ssids));
@@ -318,7 +568,7 @@ impl RuntimeSession {
                 if response.status == 0 {
                     return Ok(response.data);
                 }
-                // Runtime API 1.49 / 1.51 / 1.52 over USB & BLE does not list SSIDs via 0x80 [0xff]
+                // Older Runtime firmware over USB & BLE does not list SSIDs via 0x80 [0xff]
                 // and rejects it with status 4. Fall back to empty 0x80 query (0/1 saved indicator),
                 // tagged with 0xfe so the UI distinguishes summary mode from an enumerated list.
                 if response.status == 4 {
@@ -503,6 +753,21 @@ mod tests {
         unknown_version[0] = 2;
         assert!(validate_rtc(unknown_version).is_err());
         assert!(validate_rtc(fixture[..55].to_vec()).is_err());
+    }
+
+    #[test]
+    fn rtc_install_anchor_before_first_sync() {
+        let mut data = include_bytes!("../../../../../tests/fixtures/protocol/tinyspec-rtc-v1.bin").to_vec();
+        data[4..8].copy_from_slice(&1u32.to_le_bytes());
+        data[24..32].fill(0);
+        data[32..40].copy_from_slice(&i64::MIN.to_le_bytes());
+        data[52..56].fill(0);
+        assert!(validate_rtc(data.clone()).is_ok());
+        data[24..32].copy_from_slice(&1i64.to_le_bytes());
+        assert!(validate_rtc(data.clone()).is_err());
+        data[24..32].fill(0);
+        data[16..24].fill(0);
+        assert!(validate_rtc(data).is_err());
     }
 
     #[tokio::test]
@@ -1007,5 +1272,368 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_delete, vec![1, 4, b'H', b'o', b'm', b'e']);
+    }
+
+    #[tokio::test]
+    async fn ha_mqtt_and_connection_commands_follow_firmware_r83_contract() {
+        struct HaMockLink {
+            log: Vec<(u8, Vec<u8>)>,
+            mqtt_broker: Vec<u8>,
+            mqtt_ca_saved: bool,
+            mqtt_enabled: bool,
+            mqtt_compact: bool,
+            ha_interval: u16,
+            ha_armed: bool,
+            ha_live: bool,
+        }
+
+        impl HaMockLink {
+            fn mqtt_bytes(&self) -> Vec<u8> {
+                let mut out = vec![0u8; 72];
+                out[0] = 2;
+                out[1] = u8::from(self.mqtt_enabled);
+                out[2] = 0;
+                out[3] = (u8::from(self.mqtt_ca_saved) << 1) | (u8::from(self.mqtt_compact) << 2);
+                out[4..6].copy_from_slice(&8883u16.to_le_bytes());
+                out[6..8].copy_from_slice(&10u16.to_le_bytes());
+                let len = self.mqtt_broker.len().min(63);
+                out[8..8 + len].copy_from_slice(&self.mqtt_broker[..len]);
+                out
+            }
+
+            fn connection_bytes(&self) -> Vec<u8> {
+                let mut out = self.mqtt_bytes();
+                out.resize(96, 0);
+                out[72] = 1;
+                out[73] = 7;
+                out[74] = 1;
+                out[75] = 3;
+                out[76] = 3;
+                out[77] = u8::from(self.ha_live);
+                out[80..84].copy_from_slice(&[192, 168, 1, 50]);
+                out[84..88].copy_from_slice(&(-58i32).to_le_bytes());
+                out[92..96].copy_from_slice(&12345u32.to_le_bytes());
+                out
+            }
+        }
+
+        impl RuntimeTransport for HaMockLink {
+            fn capabilities(&self) -> &[Capability] {
+                &[]
+            }
+
+            fn query<'a>(
+                &'a mut self,
+                operation: u8,
+                argument: &'a [u8],
+                _limit: Duration,
+            ) -> DeviceTask<'a, RuntimeReply> {
+                Box::pin(async move {
+                    self.log.push((operation, argument.to_vec()));
+                    let data = match operation {
+                        0x8e => {
+                            if argument.len() == 2 {
+                                self.ha_interval = u16::from_le_bytes([argument[0], argument[1]]);
+                            } else if argument.len() == 1 {
+                                self.ha_armed = argument[0] == 1;
+                            }
+                            let mut out = self.ha_interval.to_le_bytes().to_vec();
+                            out.push(u8::from(self.ha_armed));
+                            out
+                        }
+                        0x8f => {
+                            if argument.len() == 1 {
+                                self.ha_live = argument[0] == 1;
+                            }
+                            vec![u8::from(self.ha_live)]
+                        }
+                        0x90 => match argument.first().copied() {
+                            None => self.mqtt_bytes(),
+                            Some(0x01) => {
+                                self.mqtt_broker = argument[1..].to_vec();
+                                self.mqtt_bytes()
+                            }
+                            Some(0x05) => {
+                                self.mqtt_enabled = argument.get(1).copied().unwrap_or(0) == 1;
+                                self.mqtt_bytes()
+                            }
+                            Some(0x07) => {
+                                self.mqtt_ca_saved = true;
+                                self.mqtt_bytes()
+                            }
+                            Some(0x08) => [0i32, 0, 0, 2]
+                                .into_iter()
+                                .flat_map(i32::to_le_bytes)
+                                .collect(),
+                            Some(0x09) => {
+                                self.mqtt_compact = argument.get(1).copied().unwrap_or(0) == 1;
+                                self.mqtt_bytes()
+                            }
+                            _ => self.mqtt_bytes(),
+                        },
+                        0x91 => self.connection_bytes(),
+                        0x68 => vec![argument.first().copied().unwrap_or(0)],
+                        _ => Vec::new(),
+                    };
+                    Ok(RuntimeReply { status: 0, data })
+                })
+            }
+
+            fn close(&mut self) -> DeviceTask<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let mut session = RuntimeSession {
+            identity: DeviceIdentity {
+                model: "TinySpec".into(),
+                serial_number: None,
+                firmware_version: Some("r83".into()),
+                protocol_version: 1,
+            },
+            link: Box::new(HaMockLink {
+                log: Vec::new(),
+                mqtt_broker: Vec::new(),
+                mqtt_ca_saved: false,
+                mqtt_enabled: false,
+                mqtt_compact: true,
+                ha_interval: 60,
+                ha_armed: false,
+                ha_live: false,
+            }),
+            capabilities: Vec::new(),
+            bitmap: vec![0xff; 32],
+        };
+        let limit = Duration::from_secs(1);
+
+        let monitor = session
+            .management(ManagementRequest::HaMonitorConfigure(120), limit)
+            .await
+            .unwrap();
+        assert_eq!(monitor, vec![120, 0, 0]);
+        let armed = session
+            .management(ManagementRequest::HaMonitorSetArmed(true), limit)
+            .await
+            .unwrap();
+        assert_eq!(armed, vec![120, 0, 1]);
+
+        let live = session
+            .management(ManagementRequest::HaLiveSet(true), limit)
+            .await
+            .unwrap();
+        assert_eq!(live, vec![1]);
+
+        // Switching to MQTT before broker/CA is configured must fail.
+        assert!(session
+            .management(
+                ManagementRequest::ConnectionSet {
+                    link: 2,
+                    compact: true,
+                },
+                limit,
+            )
+            .await
+            .is_err());
+
+        let pem = b"-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n-----END CERTIFICATE-----\n".to_vec();
+        // v2 firmware rejects TCP MQTT configuration.
+        assert!(session
+            .management(
+                ManagementRequest::MqttConfigure {
+                    broker: "192.168.1.10".into(),
+                    port: 1883,
+                    interval_s: 15,
+                    username: "ha".into(),
+                    password: "secret".into(),
+                    ca_pem: Vec::new(),
+                    compact: true,
+                    tls: false,
+                },
+                limit,
+            )
+            .await
+            .is_err());
+
+        let mqtt = session
+            .management(
+                ManagementRequest::MqttConfigure {
+                    broker: "192.168.1.10".into(),
+                    port: 8883,
+                    interval_s: 15,
+                    username: "ha".into(),
+                    password: "secret".into(),
+                    ca_pem: pem,
+                    compact: false,
+                    tls: true,
+                },
+                limit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(mqtt.len(), 72);
+        assert_eq!(mqtt[3] & 2, 2);
+
+        let diag = session
+            .management(ManagementRequest::MqttDiagnostics, limit)
+            .await
+            .unwrap();
+        assert_eq!(diag.len(), 16);
+
+        let switched = session
+            .management(
+                ManagementRequest::ConnectionSet {
+                    link: 2,
+                    compact: false,
+                },
+                limit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(switched, vec![1, 2, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn mqtt_v3_supports_tcp_without_ca_and_v3_status_flags() {
+        struct MqttV3MockLink {
+            broker: Vec<u8>,
+            enabled: bool,
+            compact: bool,
+            tls: bool,
+            ca_saved: bool,
+        }
+
+        impl MqttV3MockLink {
+            fn mqtt_bytes(&self) -> Vec<u8> {
+                let mut out = vec![0u8; 72];
+                out[0] = 3;
+                out[1] = u8::from(self.enabled);
+                out[2] = u8::from(self.enabled);
+                out[3] = (u8::from(self.ca_saved) << 1)
+                    | (u8::from(self.compact) << 2)
+                    | (u8::from(!self.tls) << 3);
+                out[4..6].copy_from_slice(&(if self.tls { 8883u16 } else { 1883u16 }).to_le_bytes());
+                out[6..8].copy_from_slice(&10u16.to_le_bytes());
+                let len = self.broker.len().min(63);
+                out[8..8 + len].copy_from_slice(&self.broker[..len]);
+                out
+            }
+
+            fn connection_bytes(&self) -> Vec<u8> {
+                let mut out = self.mqtt_bytes();
+                out.resize(96, 0);
+                out[72] = 1;
+                out[73] = 7;
+                out[74] = 1;
+                out[75] = 3;
+                out[80..84].copy_from_slice(&[192, 168, 1, 51]);
+                out
+            }
+        }
+
+        impl RuntimeTransport for MqttV3MockLink {
+            fn capabilities(&self) -> &[Capability] {
+                &[]
+            }
+
+            fn query<'a>(
+                &'a mut self,
+                operation: u8,
+                argument: &'a [u8],
+                _limit: Duration,
+            ) -> DeviceTask<'a, RuntimeReply> {
+                Box::pin(async move {
+                    let data = match operation {
+                        0x8f => vec![0],
+                        0x90 => match argument.first().copied() {
+                            None => self.mqtt_bytes(),
+                            Some(0x01) => {
+                                self.broker = argument[1..].to_vec();
+                                self.mqtt_bytes()
+                            }
+                            Some(0x05) => {
+                                self.enabled = argument.get(1).copied().unwrap_or(0) == 1;
+                                self.mqtt_bytes()
+                            }
+                            Some(0x09) => {
+                                self.compact = argument.get(1).copied().unwrap_or(0) == 1;
+                                self.mqtt_bytes()
+                            }
+                            Some(0x0a) => {
+                                self.tls = argument.get(1).copied().unwrap_or(1) == 1;
+                                self.mqtt_bytes()
+                            }
+                            _ => self.mqtt_bytes(),
+                        },
+                        0x91 => self.connection_bytes(),
+                        0x68 => vec![argument.first().copied().unwrap_or(0)],
+                        _ => Vec::new(),
+                    };
+                    Ok(RuntimeReply { status: 0, data })
+                })
+            }
+
+            fn close(&mut self) -> DeviceTask<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let mut session = RuntimeSession {
+            identity: DeviceIdentity {
+                model: "TinySpec".into(),
+                serial_number: None,
+                firmware_version: Some("r93".into()),
+                protocol_version: 1,
+            },
+            link: Box::new(MqttV3MockLink {
+                broker: Vec::new(),
+                enabled: false,
+                compact: true,
+                tls: true,
+                ca_saved: false,
+            }),
+            capabilities: Vec::new(),
+            bitmap: vec![0xff; 32],
+        };
+        let limit = Duration::from_secs(1);
+
+        let configured = session
+            .management(
+                ManagementRequest::MqttConfigure {
+                    broker: "192.168.1.20".into(),
+                    port: 1883,
+                    interval_s: 10,
+                    username: "tinyspec".into(),
+                    password: "secret".into(),
+                    ca_pem: Vec::new(),
+                    compact: true,
+                    tls: false,
+                },
+                limit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(configured[0], 3);
+        assert_eq!(configured[3] & 8, 8);
+        assert_eq!(configured[3] & 2, 0);
+
+        // Connection status and ConnectionSet work for TCP without CA.
+        let conn = session
+            .management(ManagementRequest::ConnectionStatus, limit)
+            .await
+            .unwrap();
+        assert_eq!(conn[0], 3);
+        assert_eq!(conn[3] & 8, 8);
+
+        let switched = session
+            .management(
+                ManagementRequest::ConnectionSet {
+                    link: 2,
+                    compact: true,
+                },
+                limit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(switched, vec![1, 2, 1, 1]);
     }
 }

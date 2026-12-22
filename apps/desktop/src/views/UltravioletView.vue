@@ -7,6 +7,11 @@ import { useInstrument } from '../composables/useInstrument'
 const { copy, formatNumber } = useI18n()
 const { connected, uvFrame, uvData, metrics } = useInstrument()
 
+const uvUnsupported = computed(() => {
+  const metric = metrics.value.ultraviolet
+  return metric?.state === 'unsupported' || (metric?.state === 'sensorError' && metric.code === -2)
+})
+
 const uviValue = computed(() => uvData.value?.daylightUvi ?? null)
 
 const uviLevel = computed(() => {
@@ -44,6 +49,15 @@ const uvStatus = computed(() => {
     </div>
 
     <EmptyDeviceState v-if="!connected" />
+
+    <section v-else-if="uvUnsupported" class="panel" role="status">
+      <header class="panel-header">
+        <h2 class="panel-title">{{ copy.uv.unsupportedTitle }}</h2>
+      </header>
+      <div class="panel-body">
+        <p>{{ copy.uv.unsupportedDescription }}</p>
+      </div>
+    </section>
 
     <div v-else class="split-equal">
       <section class="panel">

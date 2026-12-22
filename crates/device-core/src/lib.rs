@@ -153,6 +153,33 @@ pub enum ManagementRequest {
     StartPlantRecorder,
     PrepareRecorder,
     StartRecorder,
+    HaMonitorStatus,
+    HaMonitorConfigure(u16),
+    HaMonitorSetArmed(bool),
+    HaLiveStatus,
+    HaLiveSet(bool),
+    MqttStatus,
+    MqttConfigure {
+        broker: String,
+        port: u16,
+        interval_s: u16,
+        username: String,
+        password: String,
+        ca_pem: Vec<u8>,
+        compact: bool,
+        tls: bool,
+    },
+    MqttSetEnabled(bool),
+    MqttSetMode {
+        compact: bool,
+    },
+    MqttReset,
+    MqttDiagnostics,
+    ConnectionStatus,
+    ConnectionSet {
+        link: u8,
+        compact: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -350,5 +377,109 @@ impl DriverRegistry {
 
     pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.drivers.iter().map(|driver| driver.id())
+    }
+}
+
+/// Returns true when the instrument explicitly revoked the remote control session
+/// (Runtime status 8).
+pub fn is_remote_revoked_error(error: &(dyn Error + 'static)) -> bool {
+    let mut current: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err.to_string().contains("rejected (8)") {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+/// Returns true when `error` indicates that the underlying transport link was
+/// disconnected, unplugged, closed, or timed out, as opposed to an application-
+/// or protocol-level rejection from a still-connected instrument.
+pub fn is_link_lost_error(error: &(dyn Error + 'static)) -> bool {
+    let mut current: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            if matches!(
+                io_err.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::NotConnected
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+            ) {
+                return true;
+            }
+            if let Some(code) = io_err.raw_os_error() {
+                if is_os_link_lost_code(code) {
+                    return true;
+                }
+            }
+        }
+        let message = err.to_string();
+        if message == "deadline has elapsed" {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_os_link_lost_code(code: i32) -> bool {
+    // EIO (5), ENXIO (6, "Device not configured" on macOS USB unplug),
+    // EBADF (9), ENODEV (19), EPIPE (32), plus macOS/Linux socket disconnect codes.
+    matches!(
+        code,
+        5 | 6 | 9 | 19 | 32 | 50 | 51 | 54 | 57 | 58 | 64 | 65 | 100..=113
+    )
+}
+
+#[cfg(windows)]
+fn is_os_link_lost_code(code: i32) -> bool {
+    // ERROR_FILE_NOT_FOUND (2), ERROR_ACCESS_DENIED (5), ERROR_INVALID_HANDLE (6),
+    // ERROR_BAD_COMMAND (22), ERROR_GEN_FAILURE (31), ERROR_SEM_TIMEOUT (121),
+    // ERROR_OPERATION_ABORTED (995), ERROR_DEVICE_NOT_CONNECTED (1167).
+    matches!(code, 2 | 5 | 6 | 22 | 31 | 121 | 995 | 1167)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_os_link_lost_code(_code: i32) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod error_classification_tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn classifies_transport_disconnects_and_ignores_protocol_rejections() {
+        let broken_pipe: DeviceError = io::Error::from(io::ErrorKind::BrokenPipe).into();
+        assert!(is_link_lost_error(broken_pipe.as_ref()));
+        assert!(!is_remote_revoked_error(broken_pipe.as_ref()));
+
+        let timed_out: DeviceError =
+            io::Error::new(io::ErrorKind::TimedOut, "USB query timed out").into();
+        assert!(is_link_lost_error(timed_out.as_ref()));
+
+        let not_connected: DeviceError =
+            io::Error::new(io::ErrorKind::NotConnected, "No active device").into();
+        assert!(is_link_lost_error(not_connected.as_ref()));
+
+        let unsupported: DeviceError =
+            io::Error::new(io::ErrorKind::Unsupported, "Runtime queries unavailable").into();
+        assert!(!is_link_lost_error(unsupported.as_ref()));
+
+        let rejected_5: DeviceError = io::Error::other("Runtime query rejected (5)").into();
+        assert!(!is_link_lost_error(rejected_5.as_ref()));
+        assert!(!is_remote_revoked_error(rejected_5.as_ref()));
+
+        let rejected_8: DeviceError = io::Error::other("Runtime query rejected (8)").into();
+        assert!(!is_link_lost_error(rejected_8.as_ref()));
+        assert!(is_remote_revoked_error(rejected_8.as_ref()));
     }
 }

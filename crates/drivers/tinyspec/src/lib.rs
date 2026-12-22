@@ -11,6 +11,8 @@ use tokio::time::{sleep, timeout};
 pub const SERVICE_UUID: u128 = 0xc0ffee00_0054_494e_5953_504554530001;
 pub const VALUE_UUID: u128 = 0xc0ffee00_0054_494e_5953_504554530002;
 pub const UPDATE_UUID: u128 = 0xc0ffee00_0054_494e_5953_504554530004;
+pub const IAP_SERVICE_UUID: u128 = 0xc0ffee54_494e_5953_5045_434941500001;
+pub const IAP_VALUE_UUID: u128 = 0xc0ffee54_494e_5953_5045_434941500002;
 pub const DRIVER_ID: &str = "tinyspec";
 pub const SPECTRUM_SATURATED: u32 = 1;
 
@@ -221,6 +223,21 @@ impl DeviceSession for Session {
                 }
                 DisplayPreference { .. } | FlashPagePreference(_) | PageOrder(_) => {
                     return Err(invalid("Display preferences require Runtime public commands"))
+                }
+                HaMonitorStatus
+                | HaMonitorConfigure(_)
+                | HaMonitorSetArmed(_)
+                | HaLiveStatus
+                | HaLiveSet(_)
+                | MqttStatus
+                | MqttConfigure { .. }
+                | MqttSetEnabled(_)
+                | MqttSetMode { .. }
+                | MqttReset
+                | MqttDiagnostics
+                | ConnectionStatus
+                | ConnectionSet { .. } => {
+                    return Err(invalid("Home Assistant configuration requires Runtime public commands"))
                 }
             };
             packet[2] = op;
