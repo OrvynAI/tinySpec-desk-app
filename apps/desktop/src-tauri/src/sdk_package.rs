@@ -998,7 +998,6 @@ fn verify_sdk_layout_variant(
         app_id,
         ram_base,
         sdk_profile: Some(sdk.profile),
-        firmware_dir: Some(firmware_dir.to_string()),
         remote_variants: Vec::new(),
     };
 
@@ -1234,7 +1233,6 @@ fn verify_extracted_firmware_bundle(
             app_id,
             ram_base: entry.ram_base,
             sdk_profile: Some(entry.profile),
-            firmware_dir: None,
             remote_variants: Vec::new(),
         };
         validate_app_package_header(&app_bin, &release, None)?;

@@ -17,11 +17,21 @@ function load(file, modules) {
   return mod.exports
 }
 
-const { decodeRtcStatus, decodeRtcTimezone, RTC_SOURCE } = load('services/desktop.ts', {
+const { decodeRtcEnabled, decodeRtcStatus, decodeRtcTimezone, RTC_SOURCE } = load('services/desktop.ts', {
   '@tauri-apps/api/core': {}, '@tauri-apps/api/event': {}, '@tauri-apps/api/webview': {},
 })
 assert.equal(RTC_SOURCE.BOOT_NTP, 16)
 assert.equal(RTC_SOURCE.APP_BOOT_SCREEN, 32)
+function enabledReply(flag) {
+  const view = new DataView(new ArrayBuffer(1))
+  view.setUint8(0, Number(flag))
+  return view
+}
+assert.equal(decodeRtcEnabled(new DataView(new ArrayBuffer(0))), null)
+assert.equal(decodeRtcEnabled(enabledReply(false)), false)
+assert.equal(decodeRtcEnabled(enabledReply(true)), true)
+assert.throws(() => decodeRtcEnabled(enabledReply(2)))
+assert.throws(() => decodeRtcEnabled(new DataView(new ArrayBuffer(2))))
 function tzReply(minutes) {
   const view = new DataView(new ArrayBuffer(4))
   view.setInt32(0, minutes, true)
@@ -66,7 +76,9 @@ let now = 1000
 Object.defineProperty(global, 'performance', { configurable: true, value: { now: () => now } })
 const calls = []
 let oldFirmware = false
-let deviceStatus = status(false)
+let supportsEnabledSwitch = true
+let deviceEnabled = false
+let deviceStatus = status(false, 0, 3600)
 let deviceTimezone = 480
 const { useInstrument } = load('composables/useInstrument.ts', {
   vue,
@@ -84,6 +96,14 @@ const { useInstrument } = load('composables/useInstrument.ts', {
       if (!action.action.startsWith('rtc')) return new DataView(new ArrayBuffer(12))
       calls.push(action)
       if (oldFirmware) return new DataView(new ArrayBuffer(0))
+      if (action.action === 'rtcEnabled') {
+        if (!supportsEnabledSwitch) return new DataView(new ArrayBuffer(0))
+        if (typeof action.enabled === 'boolean') {
+          deviceEnabled = action.enabled
+          deviceStatus = deviceEnabled ? status(false, 7, 3600) : status(false, 0, 3600)
+        }
+        return enabledReply(deviceEnabled)
+      }
       if (action.action === 'rtcTimezone') {
         if (typeof action.offsetMinutes === 'number') deviceTimezone = action.offsetMinutes
         return tzReply(deviceTimezone)
@@ -92,6 +112,7 @@ const { useInstrument } = load('composables/useInstrument.ts', {
       if (action.action === 'rtcConfigure') deviceStatus = status(true, action.sources, action.interval)
       return deviceStatus
     },
+    decodeRtcEnabled,
     decodeRtcStatus,
     decodeRtcTimezone,
   },
@@ -103,13 +124,19 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 ;(async () => {
   await instrument.connect('ble:test')
   await wait(600)
-  assert.deepEqual(calls.slice(0, 3), [
+  assert.deepEqual(calls, [
     { action: 'rtcStatus', deviceId: 'ble:test' },
+    { action: 'rtcEnabled', deviceId: 'ble:test' },
     { action: 'rtcTimezone', deviceId: 'ble:test' },
-    { action: 'rtcSync', deviceId: 'ble:test', serial: 'TEST-RTC', automatic: true },
   ])
-  assert.equal(instrument.rtc.value.valid, true)
+  assert.equal(instrument.rtcEnabled.value, false)
+  assert.equal(instrument.rtc.value.valid, false)
   assert.equal(instrument.rtcTimezone.value, 480)
+  await instrument.setRtcEnabled(true)
+  assert.equal(instrument.rtcEnabled.value, true)
+  await wait(400)
+  assert.equal(calls.some(call => call.action === 'rtcSync' && call.automatic === true), true)
+  assert.equal(instrument.rtc.value.valid, true)
   await instrument.setRtcTimezone(-300)
   assert.deepEqual(calls.at(-1), { action: 'rtcTimezone', deviceId: 'ble:test', serial: 'TEST-RTC', offsetMinutes: -300 })
   assert.equal(instrument.rtcTimezone.value, -300)
@@ -121,9 +148,25 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
   now += 11000
   await wait(400)
   assert.equal(calls.at(-1).automatic, true)
+  await instrument.setRtcEnabled(false)
+  assert.equal(instrument.rtcEnabled.value, false)
+  assert.equal(instrument.rtc.value.valid, false)
+  const callsAfterDisable = calls.length
+  now += 11000
+  await wait(400)
+  assert.equal(calls.slice(callsAfterDisable).every(call => call.action === 'rtcStatus'), true)
   await instrument.disconnect()
   assert.equal(instrument.rtc.value, undefined)
+  assert.equal(instrument.rtcEnabled.value, undefined)
   assert.equal(instrument.rtcTimezone.value, undefined)
+  supportsEnabledSwitch = false
+  deviceStatus = status(false, 7, 3600)
+  calls.length = 0
+  await instrument.connect('ble:pre-r115')
+  await wait(600)
+  assert.equal(instrument.rtcEnabled.value, null)
+  assert.equal(instrument.rtc.value.valid, true)
+  await instrument.disconnect()
   oldFirmware = true
   calls.length = 0
   await instrument.connect('ble:legacy')
@@ -131,8 +174,9 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
   now += 11000
   await wait(400)
   assert.equal(instrument.rtc.value, null)
+  assert.equal(instrument.rtcEnabled.value, null)
   assert.equal(instrument.rtcTimezone.value, null)
   assert.deepEqual(calls, [{ action: 'rtcStatus', deviceId: 'ble:legacy' }])
   await instrument.disconnect()
-  console.log('RTC status, timezone decoding, automatic and manual sync, configuration, and legacy firmware passed.')
+  console.log('RTC enabled switch, status, timezone decoding, automatic and manual sync, configuration, and legacy firmware passed.')
 })().catch(error => { console.error(error); process.exit(1) })

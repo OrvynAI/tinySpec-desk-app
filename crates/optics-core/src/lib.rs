@@ -1,5 +1,12 @@
 //! Numerical operations on spectra, independent of acquisition and UI.
 
+pub mod reconstruct;
+pub use reconstruct::{
+    reconstruct_c09_from_ordered_12, reconstruct_c09_spectrum, try_reconstruct_c09_from_ordered_12,
+    try_reconstruct_c09_spectrum, ReconstructError, ReconstructedSpectrum, C09_MODEL_ID,
+    PRODUCT_V2_CALIBRATION_ID, PRODUCT_V2_SLOTS, TCS_CALIBRATION_ONE,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpectrumError {
     Empty,

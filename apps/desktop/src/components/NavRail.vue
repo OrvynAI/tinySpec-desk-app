@@ -17,9 +17,11 @@ import {
 } from '@lucide/vue'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument, type ViewId } from '../composables/useInstrument'
+import { useUpdates } from '../composables/useUpdates'
 
 const { copy } = useI18n()
 const { activeView, connected, visibleFrame, heldFrame, stale } = useInstrument()
+const { firmwareReminder } = useUpdates()
 
 const sections: {
   key: 'measurement' | 'instrument' | 'diagnostics'
@@ -72,6 +74,12 @@ const sections: {
           >
             <component :is="item.icon" :size="16" class="nav-icon" aria-hidden="true" />
             <span class="nav-label">{{ copy.views[item.id] }}</span>
+            <span
+              v-if="item.id === 'updates' && firmwareReminder"
+              class="nav-update-dot"
+              data-kind="firmware"
+              aria-hidden="true"
+            ></span>
           </button>
         </div>
       </div>
@@ -184,6 +192,19 @@ const sections: {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.nav-update-dot {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--accent);
+}
+
+.nav-update-dot[data-kind="firmware"] {
+  background: var(--warning);
 }
 
 .rail-footer {

@@ -1,4 +1,8 @@
-import { requestManagement } from './desktop'
+import {
+  downloadPlantRecordsNative,
+  onRecorderDownloadProgress,
+  requestManagement,
+} from './desktop'
 
 export interface DevicePlantSample {
   sessionId: number
@@ -69,7 +73,39 @@ export async function readDevicePlantSessions(
   serial: string,
   active: () => boolean,
   onStatus?: (status: PlantRecorderStatus) => void,
+  onProgress?: (loaded: number, total: number) => void,
 ) {
+  if (typeof downloadPlantRecordsNative === 'function') {
+    const unlisten = typeof onRecorderDownloadProgress === 'function'
+      ? await onRecorderDownloadProgress((progress) => {
+          if (progress.kind === 'plant' && active()) {
+            onProgress?.(progress.loaded, progress.total)
+          }
+        })
+      : () => {}
+    try {
+      const nativeResult = await downloadPlantRecordsNative(deviceId, serial)
+      if (nativeResult) {
+        if (!active()) return null
+        onStatus?.(nativeResult.status)
+        onProgress?.(nativeResult.samples.length, nativeResult.status.records)
+        const sessions = new Map<number, DevicePlantSample[]>()
+        for (const sample of nativeResult.samples) {
+          const samples = sessions.get(sample.sessionId) ?? []
+          const previous = samples.at(-1)
+          if (previous && (sample.elapsedMs <= previous.elapsedMs || sample.dose < previous.dose)) {
+            throw new Error('Invalid PPFD recording sequence')
+          }
+          samples.push(sample)
+          sessions.set(sample.sessionId, samples)
+        }
+        return sessions
+      }
+    } finally {
+      unlisten()
+    }
+  }
+
   const sessions = new Map<number, DevicePlantSample[]>()
   let batch = 0
   let row = 0
@@ -100,6 +136,7 @@ export async function readDevicePlantSessions(
       sessions.set(sample.sessionId, samples)
     }
     count += page.samples.length
+    onProgress?.(count, expected)
     if (count > expected) throw new Error('PPFD records changed during download')
     if (page.done) {
       if (count !== expected) throw new Error('Incomplete PPFD recorder download')

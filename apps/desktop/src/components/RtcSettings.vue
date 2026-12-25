@@ -10,7 +10,8 @@ const props = defineProps<{
 }>()
 
 const { copy, intlLocale, locale } = useI18n()
-const { rtc, rtcTimezone, rtcBusy, rtcError, syncRtc, configureRtc, setRtcTimezone } = useInstrument()
+const { rtc, rtcEnabled, rtcTimezone, rtcBusy, rtcError, syncRtc, configureRtc, setRtcEnabled, setRtcTimezone } = useInstrument()
+const rtcDisabled = computed(() => rtcEnabled.value === false)
 const sources = ref(0)
 const interval = ref(86400)
 const configured = ref(false)
@@ -146,7 +147,7 @@ function toggle(bit: number) {
   <section class="panel">
     <header class="panel-header">
       <h2 class="panel-title">{{ copy.rtc.title }}</h2>
-      <button v-if="rtc" type="button" class="btn btn-sm" :disabled="rtcBusy" @click="syncRtc">
+      <button v-if="rtc" type="button" class="btn btn-sm" :disabled="rtcBusy || rtcDisabled" @click="syncRtc">
         {{ copy.rtc.sync }}
       </button>
     </header>
@@ -155,14 +156,29 @@ function toggle(bit: number) {
       <p v-if="rtc === null" class="muted">{{ copy.rtc.unsupported }}</p>
       <p v-else-if="rtc === undefined && !rtcError" class="muted">{{ copy.rtc.loading }}</p>
       <div v-else-if="rtc" class="setting-list">
+        <div v-if="typeof rtcEnabled === 'boolean'" class="setting-row">
+          <div class="setting-info">
+            <strong id="rtc-master-enabled-label">{{ copy.rtc.enabled }}</strong>
+            <span>{{ copy.rtc.enabledHint }}</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            class="switch"
+            aria-labelledby="rtc-master-enabled-label"
+            :aria-checked="rtcEnabled"
+            :disabled="rtcBusy"
+            @click="setRtcEnabled(!rtcEnabled)"
+          ><span class="switch-thumb"></span></button>
+        </div>
         <div class="setting-row">
           <div class="setting-info">
             <strong>{{ copy.rtc.status }}</strong>
-            <span>{{ rtc.valid ? copy.rtc.valid : copy.rtc.invalid }}</span>
+            <span>{{ rtcDisabled ? copy.rtc.disabledStatus : rtc.valid ? copy.rtc.valid : copy.rtc.invalid }}</span>
           </div>
-          <span class="mono">{{ rtc.valid ? formatTime(rtc.utcMs) : '—' }}</span>
+          <span class="mono">{{ !rtcDisabled && rtc.valid ? formatTime(rtc.utcMs) : '—' }}</span>
         </div>
-        <div v-if="typeof rtcTimezone === 'number' && rtc.valid" class="setting-row">
+        <div v-if="typeof rtcTimezone === 'number' && !rtcDisabled && rtc.valid" class="setting-row">
           <div class="setting-info">
             <strong>{{ copy.rtc.deviceLocalTime }}</strong>
           </div>
@@ -188,7 +204,7 @@ function toggle(bit: number) {
           </div>
           <div class="rtc-sources">
             <label v-for="[bit, label] in labels" :key="bit">
-              <input type="checkbox" :checked="Boolean(sources & bit)" :disabled="rtcBusy" @change="toggle(bit)" />
+              <input type="checkbox" :checked="Boolean(sources & bit)" :disabled="rtcBusy || rtcDisabled" @change="toggle(bit)" />
               {{ label }}
             </label>
           </div>
@@ -204,12 +220,12 @@ function toggle(bit: number) {
             class="switch"
             aria-labelledby="rtc-boot-ntp-label"
             :aria-checked="bootNtpEnabled"
-            :disabled="rtcBusy"
+            :disabled="rtcBusy || rtcDisabled"
             @click="toggle(RTC_SOURCE.BOOT_NTP)"
           ><span class="switch-thumb"></span></button>
         </div>
         <div
-          v-if="bootNtpWifiNote"
+          v-if="!rtcDisabled && bootNtpWifiNote"
           :class="bootNtpWifiNote.warn ? 'banner banner-warning rtc-wifi-note' : 'rtc-note'"
           :role="bootNtpWifiNote.warn ? 'status' : undefined"
         >
@@ -226,7 +242,7 @@ function toggle(bit: number) {
             class="switch"
             aria-labelledby="rtc-app-boot-screen-label"
             :aria-checked="appBootScreenEnabled"
-            :disabled="rtcBusy"
+            :disabled="rtcBusy || rtcDisabled"
             @click="toggle(RTC_SOURCE.APP_BOOT_SCREEN)"
           ><span class="switch-thumb"></span></button>
         </div>
@@ -236,15 +252,15 @@ function toggle(bit: number) {
           </div>
           <div class="rtc-interval-controls">
             <div class="segmented rtc-presets" role="group" :aria-label="copy.rtc.interval">
-              <button v-for="days in [1, 3, 7, 30]" :key="days" type="button" :aria-pressed="interval === days * 86400" :disabled="rtcBusy" @click="interval = days * 86400">
+              <button v-for="days in [1, 3, 7, 30]" :key="days" type="button" :aria-pressed="interval === days * 86400" :disabled="rtcBusy || rtcDisabled" @click="interval = days * 86400">
                 {{ days }} {{ copy.rtc.days }}
               </button>
             </div>
-            <input id="rtc-interval" v-model.number="interval" class="input mono" type="number" min="60" max="2592000" step="1" :disabled="rtcBusy" />
+            <input id="rtc-interval" v-model.number="interval" class="input mono" type="number" min="60" max="2592000" step="1" :disabled="rtcBusy || rtcDisabled" />
             <button
               type="button"
               class="btn btn-sm btn-primary"
-              :disabled="rtcBusy || !dirty || !Number.isInteger(interval) || interval < 60 || interval > 2592000"
+              :disabled="rtcBusy || rtcDisabled || !dirty || !Number.isInteger(interval) || interval < 60 || interval > 2592000"
               @click="configureRtc(sources, interval)"
             >
               {{ copy.rtc.save }}

@@ -30,6 +30,7 @@ export type ManagementAction =
   | { action: 'rtcSync'; deviceId: string; serial: string; automatic: boolean }
   | { action: 'rtcConfigure'; deviceId: string; serial: string; sources: number; interval: number }
   | { action: 'rtcTimezone'; deviceId: string; serial?: string; offsetMinutes?: number }
+  | { action: 'rtcEnabled'; deviceId: string; serial?: string; enabled?: boolean }
   | { action: 'saveWifiProfile'; ssid: string; password: string }
   | { action: 'removeWifiProfile'; ssid: number[] }
   | { action: 'flashControl'; op: number; config?: number[] }
@@ -60,6 +61,8 @@ export type ManagementAction =
     }
   | { action: 'mqttSetEnabled'; enabled: boolean }
   | { action: 'mqttSetMode'; compact: boolean }
+  | { action: 'mqttSleepStatus' }
+  | { action: 'mqttSleepConfigure'; enabled: boolean; intervalS: number }
   | { action: 'connectionSet'; link: number; compact: boolean }
 
 export interface LiveSpectrum {
@@ -256,6 +259,67 @@ export interface RepositoryStatus {
   name: string
   release: SdkRelease | null
   error: string | null
+}
+
+export type LocalizedText =
+  | string
+  | {
+      'zh-CN'?: string
+      zh?: string
+      en?: string
+      [locale: string]: string | undefined
+    }
+
+export interface AppChangelogEntry {
+  category: string
+  title: LocalizedText
+  details: LocalizedText
+  scope: LocalizedText
+  validation: LocalizedText
+}
+
+export interface AppChangelog {
+  summary: LocalizedText
+  changes: AppChangelogEntry[]
+  knownIssues: LocalizedText[]
+  upgradeNotes: LocalizedText[]
+}
+
+export interface AppUpdateRelease {
+  version: string
+  publishedAt: string | null
+  notes: LocalizedText | null
+  changelog: AppChangelog | null
+  filename: string
+  url: string
+  size: number | null
+  sha256: string
+}
+
+export interface AppUpdateSourceStatus {
+  name: string
+  status: string
+}
+
+export interface AppUpdateCheckResult {
+  currentVersion: string
+  target: string
+  updateAvailable: boolean
+  source: string | null
+  release: AppUpdateRelease | null
+  checkedSources: AppUpdateSourceStatus[]
+}
+
+export interface AppUpdateProgress {
+  stage: 'downloading' | 'verifying' | 'installing'
+  downloadedBytes: number
+  totalBytes: number
+}
+
+export interface AppUpdateInstallResult {
+  mode: 'autoRestarting' | 'openedInstaller'
+  version: string
+  installerPath: string
 }
 
 export interface LocalPackageVariantInfo {
@@ -558,6 +622,15 @@ export const readGlassMeasurement = (action?: 'capture' | 'reset') =>
   invoke<GlassMeasurementSnapshot>('read_glass_measurement', { action: action ?? null })
 export const readIrDetection = (resetMode?: 'all' | 'peak') =>
   invoke<IrDetectionSnapshot>('read_ir_detection', { resetMode: resetMode ?? null })
+export const checkAppUpdate = () => invoke<AppUpdateCheckResult>('check_app_update')
+export const downloadAndInstallAppUpdate = (params: {
+  version: string
+  url: string
+  sha256: string
+  size: number | null
+  filename: string
+}) => invoke<AppUpdateInstallResult>('download_and_install_app_update', params)
+export const checkCosRelease = () => invoke<RepositoryStatus>('check_cos_release')
 export const checkSdkReleases = () => invoke<RepositoryStatus[]>('check_sdk_releases')
 
 export const openSdkReleases = (source: string) => invoke<void>('open_sdk_releases', { source })
@@ -675,6 +748,13 @@ export async function onFirmwareUpdateProgress(
   return listen<FirmwareUpdateProgress>('firmware-update-progress', event => handler(event.payload))
 }
 
+export async function onAppUpdateProgress(
+  handler: (progress: AppUpdateProgress) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {}
+  return listen<AppUpdateProgress>('app-update-progress', event => handler(event.payload))
+}
+
 export interface ConnectionLostEvent {
   reason: 'lost' | 'revoked' | 'released'
   message: string
@@ -730,6 +810,12 @@ export function decodeRtcTimezone(data: DataView): number | null {
   const offset = data.getInt32(0, true)
   if (offset < -720 || offset > 840) throw new Error('Invalid RTC timezone offset')
   return offset
+}
+
+export function decodeRtcEnabled(data: DataView): boolean | null {
+  if (data.byteLength === 0) return null
+  if (data.byteLength !== 1 || data.getUint8(0) > 1) throw new Error('Invalid RTC enabled response')
+  return data.getUint8(0) === 1
 }
 
 export async function readDevicePower(): Promise<DevicePower> {
@@ -1326,8 +1412,177 @@ export async function readMqttDiagnostics(): Promise<MqttDiagnostics> {
   return decodeMqttDiagnostics(await requestManagement({ action: 'mqttDiagnostics' }))
 }
 
+export interface MqttSleepStatus {
+  enabled: boolean
+  intervalS: number
+}
+
+export function decodeMqttSleepStatus(view: DataView): MqttSleepStatus | null {
+  if (view.byteLength === 0) return null
+  if (view.byteLength !== 4 || view.getUint8(0) !== 1 || view.getUint8(1) > 1) {
+    throw new Error('Unsupported MQTT sleep response; update Runtime')
+  }
+  const intervalS = view.getUint16(2, true)
+  if (intervalS < 15 || intervalS > 3600) {
+    throw new Error('Unsupported MQTT sleep response; update Runtime')
+  }
+  return { enabled: view.getUint8(1) === 1, intervalS }
+}
+
+export async function readMqttSleepStatus(): Promise<MqttSleepStatus | null> {
+  return decodeMqttSleepStatus(await requestManagement({ action: 'mqttSleepStatus' }))
+}
+
+export async function configureMqttSleep(enabled: boolean, intervalS: number): Promise<MqttSleepStatus> {
+  const decoded = decodeMqttSleepStatus(
+    await requestManagement({ action: 'mqttSleepConfigure', enabled, intervalS }),
+  )
+  if (!decoded) throw new Error('Unsupported MQTT sleep response; update Runtime')
+  return decoded
+}
+
 export async function readConnectionStatus(): Promise<ConnectionStatus> {
   return decodeConnectionStatus(await requestManagement({ action: 'connectionStatus' }))
+}
+
+export interface DeviceCalibrationData {
+  version: number
+  factors: number[]
+}
+
+export function decodeDeviceCalibration(data: DataView): DeviceCalibrationData | null {
+  if (data.byteLength !== 56) return null
+  const version = data.getUint32(0, true)
+  if (version !== 1) return null
+  const factors = Array.from({ length: 13 }, (_, i) => data.getUint32(4 + i * 4, true))
+  return { version, factors }
+}
+
+export interface ReconstructedSpectrumFrame {
+  algorithm: string
+  modelId: number
+  calibrationApplied: boolean
+  points: [number, number][]
+  peakNm: number
+  directRa: number | null
+  lux: number | null
+  cctK: number | null
+  duv: number | null
+  xy: [number, number] | null
+}
+
+export interface ReconstructedSummaryItem {
+  peakNm: number | null
+  directRa: number | null
+  lux: number | null
+  cctK: number | null
+  duv: number | null
+}
+
+export async function reconstructSpectrumFrame(params: {
+  channels: number[]
+  channelLayout: 'raw18' | 'ordered12'
+  gainMilli: number
+  integrationUs: number
+  calibrationFactors?: number[] | null
+}): Promise<ReconstructedSpectrumFrame> {
+  if (!isDesktopRuntime()) {
+    throw new Error('Host spectrum reconstruction requires the Tauri desktop runtime')
+  }
+  return invoke<ReconstructedSpectrumFrame>('reconstruct_spectrum_frame', {
+    request: {
+      channels: params.channels.map(v => Math.max(0, Math.min(65535, Math.round(v)))),
+      channelLayout: params.channelLayout,
+      gainMilli: params.gainMilli,
+      integrationUs: params.integrationUs,
+      calibrationFactors: params.calibrationFactors ?? null,
+    },
+  })
+}
+
+export async function reconstructSpectrumSummaryBatch(params: {
+  channelLayout: 'raw18' | 'ordered12'
+  calibrationFactors?: number[] | null
+  frames: { channels: number[]; gainMilli: number; integrationUs: number }[]
+}): Promise<ReconstructedSummaryItem[] | null> {
+  if (!isDesktopRuntime()) return null
+  return invoke<ReconstructedSummaryItem[]>('reconstruct_spectrum_summary_batch', {
+    request: {
+      channelLayout: params.channelLayout,
+      calibrationFactors: params.calibrationFactors ?? null,
+      frames: params.frames.map(f => ({
+        channels: f.channels.map(v => Math.max(0, Math.min(65535, Math.round(v)))),
+        gainMilli: f.gainMilli,
+        integrationUs: f.integrationUs,
+      })),
+    },
+  })
+}
+
+export interface RecorderDownloadProgress {
+  kind: 'spectrum' | 'plant'
+  loaded: number
+  total: number
+}
+
+export async function onRecorderDownloadProgress(
+  handler: (progress: RecorderDownloadProgress) => void,
+): Promise<UnlistenFn> {
+  if (!isDesktopRuntime()) return () => {}
+  return listen<RecorderDownloadProgress>('recorder-download-progress', (event) => {
+    handler(event.payload)
+  })
+}
+
+export async function downloadSpectrumRecordsNative(): Promise<{
+  status: {
+    intervalSeconds: number
+    flushSamples: number
+    batches: number
+    records: number
+    capacity: number
+    retentionSeconds: number
+    lastError: number
+  }
+  records: {
+    bootId: number
+    firstSlotMs: number
+    sampleIndex: number
+    timestampMs: number
+    elapsedMs: number
+    intervalSeconds: number
+    gainMilli: number
+    integrationUs: number
+    channels: number[]
+  }[]
+} | null> {
+  if (!isDesktopRuntime()) return null
+  return invoke('download_spectrum_records')
+}
+
+export async function downloadPlantRecordsNative(
+  deviceId: string,
+  serial: string,
+): Promise<{
+  status: {
+    records: number
+    capacity: number
+    retentionSeconds: number
+    batches: number
+    lastError: number
+  }
+  samples: {
+    sessionId: number
+    elapsedMs: number
+    timestampMs: number
+    ppfd: number
+    dose: number
+    modelId: number
+    calibrationId: number
+  }[]
+} | null> {
+  if (!isDesktopRuntime()) return null
+  return invoke('download_plant_records', { deviceId, serial })
 }
 
 export async function setConnectionRoute(link: ConnectionLink, mode: HaDataMode): Promise<ConnectionSetResult> {

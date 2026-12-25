@@ -97,6 +97,13 @@ fn validate_rtc_timezone(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
     Ok(data)
 }
 
+fn validate_rtc_enabled(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
+    if data.len() != 1 || data[0] > 1 {
+        return Err(invalid("Invalid RTC enabled response"));
+    }
+    Ok(data)
+}
+
 fn validate_ha_monitor(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
     if data.len() != 3 {
         return Err(invalid("Invalid HA monitor response length"));
@@ -138,6 +145,17 @@ fn validate_mqtt_status(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
 fn validate_mqtt_diagnostics(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
     if data.len() != 16 {
         return Err(invalid("Invalid MQTT diagnostics response"));
+    }
+    Ok(data)
+}
+
+fn validate_mqtt_sleep(data: Vec<u8>) -> Result<Vec<u8>, DeviceError> {
+    if data.len() != 4 || data[0] != 1 || data[1] > 1 {
+        return Err(invalid("Unsupported MQTT sleep response; update Runtime"));
+    }
+    let interval_s = u16::from_le_bytes([data[2], data[3]]);
+    if !(15..=3600).contains(&interval_s) {
+        return Err(invalid("Unsupported MQTT sleep response; update Runtime"));
     }
     Ok(data)
 }
@@ -279,6 +297,31 @@ impl RuntimeSession {
                     validate_rtc_timezone(checked(reply)?)
                 }
             }
+            RtcEnabled(enabled) => {
+                if !supports(&self.bitmap, 0x8c) {
+                    return if enabled.is_none() {
+                        Ok(Vec::new())
+                    } else {
+                        Err(invalid("RTC unavailable"))
+                    };
+                }
+                if let Some(flag) = enabled {
+                    let expected = u8::from(flag);
+                    let data = validate_rtc_enabled(
+                        self.command(0x8c, &[5, expected], limit).await?,
+                    )?;
+                    if data[0] != expected {
+                        return Err(invalid("Unexpected RTC switch state"));
+                    }
+                    Ok(data)
+                } else {
+                    let reply = self.link.query(0x8c, &[5], limit).await?;
+                    if matches!(reply.status, 4 | 5) {
+                        return Ok(Vec::new());
+                    }
+                    validate_rtc_enabled(checked(reply)?)
+                }
+            }
             ReadPower => {
                 let data = self.command(0x65, &[], limit).await?;
                 if data.len() != 20 {
@@ -340,6 +383,22 @@ impl RuntimeSession {
                     &self.command(0x82, &args, limit).await?,
                     Some((batch, row, second_half)),
                 )
+            }
+            ReadRecorderFull { batch, row } => {
+                if !self.bitmap.is_empty() && !supports(&self.bitmap, 0x82) {
+                    return Err(invalid("Recorder unavailable"));
+                }
+                let mut args = vec![3];
+                args.extend(encoded([batch, row]));
+                let data = self.command(0x82, &args, limit).await?;
+                if data.len() != 364 {
+                    return Err(invalid("Invalid Runtime recorder response"));
+                }
+                let raw = words(&data[..76], 19)?;
+                if raw[12] > 8 || raw[11] > 1 {
+                    return Err(invalid("Invalid Runtime recorder page header"));
+                }
+                Ok(data)
             }
             ReadPlantRecorder { batch, row } => {
                 if !self.bitmap.is_empty() && !supports(&self.bitmap, 0x82) {
@@ -520,6 +579,36 @@ impl RuntimeSession {
                     return Err(invalid("MQTT configuration unavailable"));
                 }
                 validate_mqtt_diagnostics(self.command(0x90, &[0x08], limit).await?)
+            }
+            MqttSleepStatus => {
+                if !supports(&self.bitmap, 0x90) {
+                    return Ok(Vec::new());
+                }
+                let reply = self.link.query(0x90, &[0x0b], limit).await?;
+                if matches!(reply.status, 4 | 5) {
+                    return Ok(Vec::new());
+                }
+                validate_mqtt_sleep(checked(reply)?)
+            }
+            MqttSleepConfigure {
+                enabled,
+                interval_s,
+            } => {
+                if !supports(&self.bitmap, 0x90) {
+                    return Err(invalid("MQTT configuration unavailable"));
+                }
+                if !(15..=3600).contains(&interval_s) {
+                    return Err(invalid("Supply sleep interval 15..3600"));
+                }
+                let [lo, hi] = interval_s.to_le_bytes();
+                let expected = u8::from(enabled);
+                let data = validate_mqtt_sleep(
+                    self.command(0x90, &[0x0b, expected, lo, hi], limit).await?,
+                )?;
+                if data[1] != expected || u16::from_le_bytes([data[2], data[3]]) != interval_s {
+                    return Err(invalid("Unexpected MQTT sleep configuration state"));
+                }
+                Ok(data)
             }
             ConnectionStatus => {
                 if !supports(&self.bitmap, 0x91) {
@@ -1045,6 +1134,93 @@ mod tests {
         assert_eq!(session.management(ManagementRequest::RtcTimezone(Some(-300)), limit).await.unwrap(), (-300i32).to_le_bytes());
         assert!(session.management(ManagementRequest::RtcTimezone(Some(-721)), limit).await.is_err());
         assert!(session.management(ManagementRequest::RtcTimezone(Some(841)), limit).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rtc_enabled_reads_writes_and_falls_back_on_legacy() {
+        use std::collections::VecDeque;
+        struct EnabledLink(VecDeque<RuntimeReply>);
+        impl RuntimeTransport for EnabledLink {
+            fn query<'a>(&'a mut self, command: u8, args: &'a [u8], _: Duration)
+                -> DeviceTask<'a, RuntimeReply> {
+                Box::pin(async move {
+                    assert_eq!(command, 0x8c);
+                    assert_eq!(args[0], 5);
+                    Ok(self.0.pop_front().expect("unexpected rtc enabled request"))
+                })
+            }
+            fn capabilities(&self) -> &[Capability] { &[] }
+        }
+        let mut session = RuntimeSession {
+            identity: DeviceIdentity { model: "TinySpec".into(), serial_number: None, firmware_version: None, protocol_version: 1 },
+            link: Box::new(EnabledLink(VecDeque::from([
+                RuntimeReply { status: 4, data: Vec::new() },
+                RuntimeReply { status: 5, data: Vec::new() },
+                RuntimeReply { status: 0, data: vec![0] },
+                RuntimeReply { status: 0, data: vec![1] },
+                RuntimeReply { status: 0, data: vec![0] },
+                RuntimeReply { status: 0, data: vec![0] },
+                RuntimeReply { status: 0, data: vec![2] },
+            ]))),
+            capabilities: vec![],
+            bitmap: vec![0; 32],
+        };
+        let limit = Duration::from_secs(1);
+        assert!(session.management(ManagementRequest::RtcEnabled(None), limit).await.unwrap().is_empty());
+        assert!(session.management(ManagementRequest::RtcEnabled(Some(true)), limit).await.is_err());
+        session.bitmap[0x8c / 8] |= 1 << (0x8c % 8);
+        assert!(session.management(ManagementRequest::RtcEnabled(None), limit).await.unwrap().is_empty());
+        assert!(session.management(ManagementRequest::RtcEnabled(None), limit).await.unwrap().is_empty());
+        assert_eq!(session.management(ManagementRequest::RtcEnabled(None), limit).await.unwrap(), vec![0]);
+        assert_eq!(session.management(ManagementRequest::RtcEnabled(Some(true)), limit).await.unwrap(), vec![1]);
+        assert_eq!(session.management(ManagementRequest::RtcEnabled(Some(false)), limit).await.unwrap(), vec![0]);
+        assert!(session.management(ManagementRequest::RtcEnabled(Some(true)), limit).await.is_err());
+        assert!(session.management(ManagementRequest::RtcEnabled(None), limit).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mqtt_sleep_reads_writes_validates_and_falls_back_on_legacy() {
+        use std::collections::VecDeque;
+        struct SleepLink(VecDeque<(Vec<u8>, RuntimeReply)>);
+        impl RuntimeTransport for SleepLink {
+            fn query<'a>(&'a mut self, command: u8, args: &'a [u8], _: Duration)
+                -> DeviceTask<'a, RuntimeReply> {
+                Box::pin(async move {
+                    assert_eq!(command, 0x90);
+                    let (expected, reply) = self.0.pop_front().expect("unexpected mqtt sleep request");
+                    assert_eq!(args, expected.as_slice());
+                    Ok(reply)
+                })
+            }
+            fn capabilities(&self) -> &[Capability] { &[] }
+        }
+        let mut session = RuntimeSession {
+            identity: DeviceIdentity { model: "TinySpec".into(), serial_number: None, firmware_version: None, protocol_version: 1 },
+            link: Box::new(SleepLink(VecDeque::from([
+                (vec![0x0b], RuntimeReply { status: 4, data: Vec::new() }),
+                (vec![0x0b], RuntimeReply { status: 5, data: Vec::new() }),
+                (vec![0x0b], RuntimeReply { status: 0, data: vec![1, 0, 60, 0] }),
+                (vec![0x0b, 1, 0x2c, 0x01], RuntimeReply { status: 0, data: vec![1, 1, 0x2c, 0x01] }),
+                (vec![0x0b, 0, 0x2c, 0x01], RuntimeReply { status: 0, data: vec![1, 0, 0x2c, 0x01] }),
+                (vec![0x0b, 1, 60, 0], RuntimeReply { status: 0, data: vec![1, 0, 60, 0] }),
+                (vec![0x0b], RuntimeReply { status: 0, data: vec![1, 0, 14, 0] }),
+            ]))),
+            capabilities: vec![],
+            bitmap: vec![0; 32],
+        };
+        let limit = Duration::from_secs(1);
+        assert!(session.management(ManagementRequest::MqttSleepStatus, limit).await.unwrap().is_empty());
+        assert!(session.management(ManagementRequest::MqttSleepConfigure { enabled: true, interval_s: 300 }, limit).await.is_err());
+        session.bitmap[0x90 / 8] |= 1 << (0x90 % 8);
+        assert!(session.management(ManagementRequest::MqttSleepStatus, limit).await.unwrap().is_empty());
+        assert!(session.management(ManagementRequest::MqttSleepStatus, limit).await.unwrap().is_empty());
+        assert_eq!(session.management(ManagementRequest::MqttSleepStatus, limit).await.unwrap(), vec![1, 0, 60, 0]);
+        assert_eq!(session.management(ManagementRequest::MqttSleepConfigure { enabled: true, interval_s: 300 }, limit).await.unwrap(), vec![1, 1, 0x2c, 0x01]);
+        assert_eq!(session.management(ManagementRequest::MqttSleepConfigure { enabled: false, interval_s: 300 }, limit).await.unwrap(), vec![1, 0, 0x2c, 0x01]);
+        assert!(session.management(ManagementRequest::MqttSleepConfigure { enabled: true, interval_s: 14 }, limit).await.is_err());
+        assert!(session.management(ManagementRequest::MqttSleepConfigure { enabled: true, interval_s: 3601 }, limit).await.is_err());
+        assert!(session.management(ManagementRequest::MqttSleepConfigure { enabled: true, interval_s: 60 }, limit).await.is_err());
+        assert!(session.management(ManagementRequest::MqttSleepStatus, limit).await.is_err());
     }
 
     #[test]

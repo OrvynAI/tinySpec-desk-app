@@ -117,6 +117,7 @@ pub enum ManagementRequest {
         interval: u32,
     },
     RtcTimezone(Option<i32>),
+    RtcEnabled(Option<bool>),
     ReadSettings,
     SetField(u32, u32),
     SetPageOrder(Vec<u8>),
@@ -149,6 +150,10 @@ pub enum ManagementRequest {
         row: u32,
         second_half: bool,
     },
+    ReadRecorderFull {
+        batch: u32,
+        row: u32,
+    },
     ReadPlantRecorder { batch: u32, row: u32 },
     StartPlantRecorder,
     PrepareRecorder,
@@ -175,6 +180,11 @@ pub enum ManagementRequest {
     },
     MqttReset,
     MqttDiagnostics,
+    MqttSleepStatus,
+    MqttSleepConfigure {
+        enabled: bool,
+        interval_s: u16,
+    },
     ConnectionStatus,
     ConnectionSet {
         link: u8,

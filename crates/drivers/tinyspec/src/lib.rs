@@ -33,7 +33,7 @@ pub const VISIBLE_BANDS: [(u16, f64); 10] = [
 
 const VERSION: u8 = 1;
 const SPECTRUM: u8 = 1;
-const POLL_INTERVAL: Duration = Duration::from_millis(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 // Nominal channel centers and indexes from the firmware's RAW graph.
 // NIR is carried at slot 3. The firmware graph omits VIS and unused slots.
@@ -200,13 +200,20 @@ impl DeviceSession for Session {
                     packet[3] = if second_half { 4 } else { 0 };
                     (6, Some((batch, row)))
                 }
+                ReadRecorderFull { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Full recorder page requires Runtime v3",
+                    )
+                    .into())
+                }
                 ReadPlantRecorder { .. } | StartPlantRecorder => {
                     return Err(invalid("PPFD recorder requires Runtime 1.54"))
                 }
                 PrepareRecorder => (7, None),
                 StartRecorder => (8, None),
-                RtcStatus | RtcTimezone(None) => return Ok(Vec::new()),
-                RtcSync { .. } | RtcConfigure { .. } | RtcTimezone(Some(_)) => {
+                RtcStatus | RtcTimezone(None) | RtcEnabled(None) => return Ok(Vec::new()),
+                RtcSync { .. } | RtcConfigure { .. } | RtcTimezone(Some(_)) | RtcEnabled(Some(_)) => {
                     return Err(invalid("RTC unavailable"))
                 }
                 ReadWifiProfiles
@@ -235,6 +242,8 @@ impl DeviceSession for Session {
                 | MqttSetMode { .. }
                 | MqttReset
                 | MqttDiagnostics
+                | MqttSleepStatus
+                | MqttSleepConfigure { .. }
                 | ConnectionStatus
                 | ConnectionSet { .. } => {
                     return Err(invalid("Home Assistant configuration requires Runtime public commands"))

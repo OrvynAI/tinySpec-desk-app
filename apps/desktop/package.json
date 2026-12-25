@@ -1,16 +1,17 @@
 {
   "name": "@xanjee/desktop",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "test": "node tests/page-sampling.test.cjs && node tests/rtc-sync.test.cjs && node tests/plant-recorder.test.cjs && node tests/disconnect-detection.test.cjs && node tests/ha-status.test.cjs",
+    "test": "node tests/page-sampling.test.cjs && node tests/rtc-sync.test.cjs && node tests/plant-recorder.test.cjs && node tests/spectrum-recorder.test.cjs && node tests/disconnect-detection.test.cjs && node tests/ha-status.test.cjs",
     "test:sampling": "node tests/page-sampling.test.cjs",
     "test:rtc": "node tests/rtc-sync.test.cjs",
     "test:plant": "node tests/plant-recorder.test.cjs",
+    "test:spectrum": "node tests/spectrum-recorder.test.cjs",
     "tauri": "tauri"
   },
   "dependencies": {

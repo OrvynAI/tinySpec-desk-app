@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, type Component } from 'vue'
+import AppSettingsDrawer from './components/AppSettingsDrawer.vue'
+import AppUpdateDialog from './components/AppUpdateDialog.vue'
 import ConnectionDrawer from './components/ConnectionDrawer.vue'
 import NavRail from './components/NavRail.vue'
 import ToastStack from './components/ToastStack.vue'
 import TopBar from './components/TopBar.vue'
 import { useInstrument, type ViewId } from './composables/useInstrument'
+import { useUpdates } from './composables/useUpdates'
 import BlueLightView from './views/BlueLightView.vue'
 import ChromaticityView from './views/ChromaticityView.vue'
 import DiagnosticsView from './views/DiagnosticsView.vue'
@@ -20,6 +23,7 @@ import UltravioletView from './views/UltravioletView.vue'
 import UpdatesView from './views/UpdatesView.vue'
 
 const { activeView, startLifecycle, stopLifecycle } = useInstrument()
+const { startUpdateMonitoring, stopUpdateMonitoring } = useUpdates()
 
 const viewRegistry: Record<ViewId, Component> = {
   spectrum: LiveSpectrumView,
@@ -39,8 +43,14 @@ const viewRegistry: Record<ViewId, Component> = {
 
 const currentViewComponent = computed(() => viewRegistry[activeView.value])
 
-onMounted(startLifecycle)
-onUnmounted(stopLifecycle)
+onMounted(() => {
+  startLifecycle()
+  startUpdateMonitoring()
+})
+onUnmounted(() => {
+  stopLifecycle()
+  stopUpdateMonitoring()
+})
 </script>
 
 <template>
@@ -57,6 +67,8 @@ onUnmounted(stopLifecycle)
       </main>
     </div>
     <ConnectionDrawer />
+    <AppSettingsDrawer />
+    <AppUpdateDialog />
     <ToastStack />
   </div>
 </template>

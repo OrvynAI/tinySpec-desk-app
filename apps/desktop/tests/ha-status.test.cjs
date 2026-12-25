@@ -10,6 +10,8 @@ const events = new Map()
 let timer
 let reads = 0
 let diagnostics = 0
+let sleepState = { enabled: false, intervalS: 60 }
+const sleepWrites = []
 const connected = vue.ref(true)
 let status = {
   mqtt: { broker: 'broker.test', tls: true, caSaved: true, enabled: true, connected: true, mode: 'full' },
@@ -25,10 +27,16 @@ const modules = {
   '../services/desktop': {
     readConnectionStatus: async () => { reads++; return structuredClone(status) },
     readMqttDiagnostics: async () => { diagnostics++; return { tlsError: 0, tlsStack: 0, certificateVerifyFlags: 0 } },
+    readMqttSleepStatus: async () => (sleepState ? structuredClone(sleepState) : null),
+    configureMqttSleep: async (enabled, intervalS) => {
+      sleepWrites.push({ enabled, intervalS })
+      sleepState = { enabled, intervalS }
+      return structuredClone(sleepState)
+    },
   },
 }
 const source = fs.readFileSync(path.resolve(__dirname, '../src/components/HaSettings.vue'), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0]
-const js = ts.transpileModule(source + '\nmodule.exports = { haState, mqttActive, refresh }', { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
+const js = ts.transpileModule(source + '\nmodule.exports = { haState, mqttActive, mqttSleep, sleepInterval, toggleSleepReporting, saveSleepInterval, refresh }', { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
 const mod = { exports: {} }
 const add = (name, fn) => events.set(name, fn)
 const remove = name => events.delete(name)
@@ -44,6 +52,20 @@ const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(
   hooks.onMounted(); hooks.onActivated(); await settle()
   assert.equal(reads, 1, 'mount + activation must not duplicate queries')
   assert.equal(state.haState.value, 'publishing')
+  assert.deepEqual(state.mqttSleep.value, { enabled: false, intervalS: 60 })
+  state.toggleSleepReporting(); await settle()
+  assert.deepEqual(sleepWrites.at(-1), { enabled: true, intervalS: 60 })
+  assert.equal(state.mqttSleep.value.enabled, true)
+  state.sleepInterval.value = 300
+  state.saveSleepInterval(); await settle()
+  assert.deepEqual(sleepWrites.at(-1), { enabled: true, intervalS: 300 })
+  assert.equal(state.mqttSleep.value.intervalS, 300)
+  state.toggleSleepReporting(); await settle()
+  assert.deepEqual(sleepWrites.at(-1), { enabled: false, intervalS: 300 })
+  assert.equal(state.mqttSleep.value.enabled, false)
+  sleepState = null
+  await state.refresh()
+  assert.equal(state.mqttSleep.value, null, 'legacy firmware without sleep command must degrade to null')
   status.mqtt.connected = false
   status.wifi.mode = 3
   await state.refresh()

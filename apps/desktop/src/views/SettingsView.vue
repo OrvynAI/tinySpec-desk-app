@@ -2,10 +2,7 @@
 import {
   ArrowDown,
   ArrowUp,
-  BatteryCharging,
   Clock,
-  Download,
-  HardDrive,
   Home,
   Plus,
   RefreshCw,
@@ -28,7 +25,6 @@ import {
   decodeWifiStatus,
   decodeWifiScanResult,
   decodeWords,
-  downloadTextFile,
   requestManagement,
   readDisplayPreference,
   writeDisplayPreference,
@@ -39,18 +35,17 @@ import {
   type WifiStationStatus,
 } from '../services/desktop'
 
-const { copy, formatNumber } = useI18n()
+const { copy } = useI18n()
 const toast = useToast()
 const { connected } = useInstrument()
 const { showNir } = useSpectrumDisplay()
 
-type SettingsTab = 'display' | 'recorder' | 'wifi' | 'rtc' | 'ha'
+type SettingsTab = 'display' | 'wifi' | 'rtc' | 'ha'
 const activeTab = ref<SettingsTab>('display')
 
 const busy = ref(false)
 const supported = ref(0)
 const settings = ref<number[] | null>(null)
-const recorder = ref<number[] | null>(null)
 const wifiResult = ref<WifiProfilesResult | null>(null)
 const wifiStatus = ref<WifiStationStatus | null>(null)
 const wifiError = ref('')
@@ -88,25 +83,18 @@ const spectrumPeak = ref<number | null>(null)
 const flashPage = ref<boolean | null>(null)
 const bluePageHidden = ref<boolean | null>(null)
 
-// Recorder drafts
-const interval = ref(30)
-const flush = ref(8)
-const recordingAccepted = ref(false)
-
 // Wi-Fi form drafts
 const wifiSsid = ref('')
 const wifiPassword = ref('')
 
 // Confirmation modals
 const confirmResetOpen = ref(false)
-const confirmStartOpen = ref(false)
 
 let generation = 0
 
 const UNSUPPORTED_WORD = 0xffffffff
 
 const hasSettings = computed(() => Boolean(settings.value && (supported.value & 1)))
-const hasRecorder = computed(() => Boolean(recorder.value && (supported.value & 2)))
 const pageCount = computed(() => (settings.value?.[0] === 3 ? 8 : 10))
 const maskPageIds = [0, 4, 5, 7, 8, 9]
 const visibilityPageIds = computed(() => [...Array.from({ length: pageCount.value }, (_, id) => id).filter(id => id !== 6), ...(pageCount.value === 10 ? [10, 11, 12] : [])])
@@ -205,14 +193,6 @@ async function loadSettingsData(active: () => boolean) {
   fullPageOrder.value = true
 }
 
-async function loadRecorderData(active: () => boolean) {
-  const words = decodeWords(await requestManagement({ action: 'recorderStatus' }), 13)
-  if (!active()) return
-  recorder.value = words
-  interval.value = words[0]
-  flush.value = words[1]
-}
-
 async function loadWifiData(active: () => boolean) {
   wifiError.value = ''
   try {
@@ -239,13 +219,10 @@ function loadAll() {
     const caps = decodeWords(await requestManagement({ action: 'capabilities' }), 3)
     if (!active()) return
     runtimeFlags.value = caps[0]
-    supported.value =
-      ([3, 7].includes(caps[1]) ? caps[0] & 1 : 0) |
-      (caps[2] === 1 ? caps[0] & 2 : 0)
+    supported.value = [3, 7].includes(caps[1]) ? caps[0] & 1 : 0
     try {
       await loadDisplayPreferences(active)
       if (active() && (supported.value & 1)) await loadSettingsData(active)
-      if (active() && (supported.value & 2)) await loadRecorderData(active)
     } finally {
       if (active()) await loadWifiData(active)
     }
@@ -422,104 +399,6 @@ function confirmResetDefaults() {
   })
 }
 
-// Recorder operations
-function saveRecorderConfig() {
-  void runOp(async (active) => {
-    const targetInterval = interval.value
-    const targetFlush = flush.value
-    await requestManagement({ action: 'configure', interval: targetInterval, flush: targetFlush })
-    await loadRecorderData(active)
-    if (!active()) return
-    if (recorder.value?.[0] !== targetInterval || recorder.value?.[1] !== targetFlush) {
-      throw new Error(copy.value.settings.readbackMismatch)
-    }
-    toast.success(copy.value.settings.recorderSaved)
-  })
-}
-
-async function fetchAllRecorderRows(active: () => boolean) {
-  const records: {
-    bootId: number
-    firstSlotMs: number
-    sampleIndex: number
-    intervalSeconds: number
-    gainMilli: number
-    integrationUs: number
-    channels: number[]
-  }[] = []
-  let batch = 0
-  let row = 0
-  let secondHalf = false
-  const expected = decodeWords(await requestManagement({ action: 'recorderStatus' }), 13)
-  while (active()) {
-    const data = await requestManagement({ action: 'readPage', batch, row, secondHalf })
-    const header = decodeWords(data, 18)
-    const count = header[12]
-    if (count > 4 || data.byteLength !== 72 + count * 36) {
-      throw new Error('Invalid recorder page length')
-    }
-    for (let frame = 0; frame < count; frame += 1) {
-      records.push({
-        bootId: header[13],
-        firstSlotMs: header[14],
-        sampleIndex: frame + (secondHalf ? 4 : 0),
-        intervalSeconds: header[15],
-        gainMilli: header[16],
-        integrationUs: header[17],
-        channels: Array.from({ length: 18 }, (_, i) => data.getUint16(72 + frame * 36 + i * 2, true)),
-      })
-    }
-    if (records.length > expected[3]) throw new Error('Records changed during download')
-    if (header[11]) break
-    const sameCursor = batch === header[9] && row === header[10]
-    if (sameCursor && (secondHalf || count !== 4)) throw new Error('Recorder cursor did not advance')
-    secondHalf = sameCursor
-    batch = header[9]
-    row = header[10]
-  }
-  if (!active()) return null
-  const finalStatus = decodeWords(await requestManagement({ action: 'recorderStatus' }), 13)
-  if (!active()) return null
-  if (records.length !== expected[3] || finalStatus[3] !== expected[3] || finalStatus[2] !== expected[2]) {
-    throw new Error('Records changed during download')
-  }
-  return records
-}
-
-function downloadRecorder(format: 'json' | 'csv') {
-  void runOp(async (active) => {
-    const records = await fetchAllRecorderRows(active)
-    if (!records) return
-    if (format === 'json') {
-      downloadTextFile(
-        'tinyspec-records.json',
-        JSON.stringify({ schema: 'tinyspec.recorder.v1', records }, null, 2),
-        'application/json',
-      )
-    } else {
-      const header = [
-        'boot_id', 'first_slot_ms', 'sample_index', 'interval_s', 'gain_milli', 'integration_us',
-        ...Array.from({ length: 18 }, (_, i) => `ch${i}`),
-      ].join(',')
-      const lines = records.map(r =>
-        [r.bootId, r.firstSlotMs, r.sampleIndex, r.intervalSeconds, r.gainMilli, r.integrationUs, ...r.channels].join(','),
-      )
-      downloadTextFile('tinyspec-records.csv', [header, ...lines].join('\n'), 'text/csv;charset=utf-8')
-    }
-    toast.success(copy.value.settings.downloadedCount(records.length))
-  })
-}
-
-function confirmStartRecording() {
-  confirmStartOpen.value = false
-  void runOp(async (active) => {
-    await requestManagement({ action: 'start' })
-    if (!active()) return
-    recordingAccepted.value = true
-    toast.success(copy.value.settings.recordingAccepted)
-  })
-}
-
 // Wi-Fi operations
 function scanWifi() {
   void runOp(async active => {
@@ -612,11 +491,6 @@ function connectSavedWifi() {
   }, true)
 }
 
-const recorderPercent = computed(() => {
-  if (!recorder.value || !recorder.value[5]) return 0
-  return Math.min(100, Math.round((recorder.value[3] / recorder.value[5]) * 100))
-})
-
 watch(connected, (isConn) => {
   generation += 1
   busy.value = false
@@ -631,7 +505,6 @@ watch(connected, (isConn) => {
     runtimeFlags.value = 0
     wifiScanResults.value = null
     wifiScanning.value = false
-    recorder.value = null
     wifiResult.value = null
     wifiStatus.value = null
     wifiPassword.value = ''
@@ -639,7 +512,6 @@ watch(connected, (isConn) => {
     wifiError.value = ''
     error.value = ''
   } else {
-    recordingAccepted.value = false
     loadAll()
   }
 })
@@ -701,15 +573,6 @@ onActivated(() => {
           >
             <SlidersHorizontal :size="13" aria-hidden="true" />
             {{ copy.settings.tabs.display }}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="activeTab === 'recorder'"
-            @click="activeTab = 'recorder'"
-          >
-            <HardDrive :size="13" aria-hidden="true" />
-            {{ copy.settings.tabs.recorder }}
           </button>
           <button
             type="button"
@@ -1080,70 +943,7 @@ onActivated(() => {
         </template>
       </template>
 
-      <!-- TAB 2: AUTONOMOUS RECORDER -->
-      <template v-else-if="activeTab === 'recorder'">
-        <div v-if="!hasRecorder && !busy" class="banner banner-warning">
-          {{ copy.settings.unsupportedRecorder }}
-        </div>
-
-        <template v-if="hasRecorder && recorder">
-          <div v-if="recordingAccepted" class="banner banner-success" role="status">
-            {{ copy.settings.recordingAccepted }}
-          </div>
-
-          <section class="panel">
-            <header class="panel-header">
-              <div class="panel-title-group">
-                <h2 class="panel-title">{{ copy.settings.recorderStatusTitle }}</h2>
-                <p class="panel-subtitle mono">
-                  {{ copy.settings.storageUsed }}: {{ formatNumber(recorder[3], 0) }} / {{ formatNumber(recorder[5], 0) }} ({{ recorderPercent }}%)
-                </p>
-              </div>
-              <div class="panel-actions">
-                <button type="button" class="btn btn-sm" :disabled="busy" @click="downloadRecorder('csv')">
-                  <Download :size="13" aria-hidden="true" />
-                  {{ copy.settings.downloadCsv }}
-                </button>
-                <button type="button" class="btn btn-sm" :disabled="busy" @click="downloadRecorder('json')">
-                  <Download :size="13" aria-hidden="true" />
-                  {{ copy.settings.downloadJson }}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-soft"
-                  :disabled="busy || recordingAccepted"
-                  @click="confirmStartOpen = true"
-                >
-                  <BatteryCharging :size="14" aria-hidden="true" />
-                  {{ copy.settings.startRecording }}
-                </button>
-              </div>
-            </header>
-
-            <div class="panel-body view-stack">
-              <div class="storage-bar">
-                <div class="storage-fill" :style="{ width: `${recorderPercent}%` }"></div>
-              </div>
-
-              <form class="form-inline" @submit.prevent="saveRecorderConfig">
-                <label class="field">
-                  <span class="field-label">{{ copy.settings.recorderInterval }}</span>
-                  <input v-model.number="interval" type="number" :min="settings?.[0] === 3 ? 1 : 5" max="86400" required class="input mono" :disabled="busy" />
-                </label>
-                <label class="field">
-                  <span class="field-label">{{ copy.settings.recorderFlush }}</span>
-                  <input v-model.number="flush" type="number" min="1" max="8" required class="input mono" :disabled="busy" />
-                </label>
-                <button type="submit" class="btn btn-primary" :disabled="busy">
-                  {{ copy.settings.saveRecorder }}
-                </button>
-              </form>
-            </div>
-          </section>
-        </template>
-      </template>
-
-      <!-- TAB 3: WI-FI PROFILES -->
+      <!-- TAB 2: WI-FI PROFILES -->
       <template v-else-if="activeTab === 'wifi'">
         <div v-if="wifiError" class="banner banner-danger" role="alert">{{ wifiError }}</div>
 
@@ -1321,14 +1121,6 @@ onActivated(() => {
       danger
       @cancel="confirmResetOpen = false"
       @confirm="confirmResetDefaults"
-    />
-
-    <ConfirmDialog
-      :open="confirmStartOpen"
-      :title="copy.settings.startConfirmTitle"
-      :body="copy.settings.startConfirmBody"
-      @cancel="confirmStartOpen = false"
-      @confirm="confirmStartRecording"
     />
   </div>
 </template>
@@ -1520,27 +1312,6 @@ onActivated(() => {
 .order-btns {
   display: flex;
   gap: 2px;
-}
-
-.storage-bar {
-  height: 10px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface-alt);
-  border: 1px solid var(--border-subtle);
-  overflow: hidden;
-}
-
-.storage-fill {
-  height: 100%;
-  background: var(--accent);
-  transition: width 0.25s ease;
-}
-
-.form-inline {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 12px;
 }
 
 .wifi-list {

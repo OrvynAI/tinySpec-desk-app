@@ -1,6 +1,6 @@
 use device_core::{DriverRegistry, RuntimeTransport};
 use measurement_service::LiveMeasurement;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddrV4,
     time::{Duration, Instant},
@@ -768,6 +768,11 @@ pub enum ManagementAction {
         serial: Option<String>,
         offset_minutes: Option<i32>,
     },
+    RtcEnabled {
+        device_id: String,
+        serial: Option<String>,
+        enabled: Option<bool>,
+    },
     Settings,
     SetField {
         field: u32,
@@ -847,6 +852,12 @@ pub enum ManagementAction {
     },
     MqttReset,
     MqttDiagnostics,
+    MqttSleepStatus,
+    MqttSleepConfigure {
+        enabled: bool,
+        #[serde(rename = "intervalS")]
+        interval_s: u16,
+    },
     ConnectionStatus,
     ConnectionSet {
         link: u8,
@@ -925,6 +936,21 @@ pub async fn manage_tinyspec(
             }
             Request::RtcTimezone(offset_minutes)
         }
+        RtcEnabled {
+            device_id,
+            serial,
+            enabled,
+        } => {
+            if state.connected_id.as_deref() != Some(&device_id) {
+                return Err("RTC target changed".into());
+            }
+            if enabled.is_some()
+                && (serial.is_none() || state.connected_serial.as_deref() != serial.as_deref())
+            {
+                return Err("RTC target changed".into());
+            }
+            Request::RtcEnabled(enabled)
+        }
         Settings => Request::ReadSettings,
         SetField { field, value } => Request::SetField(field, value),
         SetPageOrder { order } => Request::SetPageOrder(order),
@@ -1002,6 +1028,14 @@ pub async fn manage_tinyspec(
         MqttSetMode { compact } => Request::MqttSetMode { compact },
         MqttReset => Request::MqttReset,
         MqttDiagnostics => Request::MqttDiagnostics,
+        MqttSleepStatus => Request::MqttSleepStatus,
+        MqttSleepConfigure {
+            enabled,
+            interval_s,
+        } => Request::MqttSleepConfigure {
+            enabled,
+            interval_s,
+        },
         ConnectionStatus => Request::ConnectionStatus,
         ConnectionSet { link, compact } => Request::ConnectionSet { link, compact },
     };
@@ -1845,6 +1879,622 @@ pub async fn read_glass_measurement(
             })
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconstructFrameRequest {
+    channels: Vec<u16>,
+    channel_layout: String,
+    gain_milli: u32,
+    integration_us: u32,
+    calibration_factors: Option<Vec<u32>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconstructedFrameResponse {
+    algorithm: &'static str,
+    model_id: u32,
+    calibration_applied: bool,
+    points: Vec<(u16, f64)>,
+    peak_nm: u16,
+    direct_ra: Option<f64>,
+    lux: Option<f64>,
+    cct_k: Option<f64>,
+    duv: Option<f64>,
+    xy: Option<[f64; 2]>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconstructedSummaryItem {
+    peak_nm: Option<u16>,
+    direct_ra: Option<f64>,
+    lux: Option<f64>,
+    cct_k: Option<f64>,
+    duv: Option<f64>,
+}
+
+fn parse_calibration_factors(factors: Option<&[u32]>) -> Option<[u32; 13]> {
+    let slice = factors?;
+    if slice.len() != 13 {
+        return None;
+    }
+    let mut out = [0u32; 13];
+    out.copy_from_slice(slice);
+    Some(out)
+}
+
+fn run_frame_reconstruction(
+    channels: &[u16],
+    channel_layout: &str,
+    gain_milli: u32,
+    integration_us: u32,
+    calibration: Option<&[u32; 13]>,
+) -> Result<measurement_service::ReconstructedSpectrum, String> {
+    match channel_layout {
+        "raw18" if channels.len() == 18 => {
+            let mut arr = [0u16; 18];
+            arr.copy_from_slice(channels);
+            measurement_service::try_reconstruct_c09_spectrum(
+                &arr,
+                gain_milli,
+                integration_us,
+                calibration,
+            )
+            .map_err(|e| e.to_string())
+        }
+        "ordered12" if channels.len() == 12 => {
+            let mut arr = [0u16; 12];
+            arr.copy_from_slice(channels);
+            measurement_service::try_reconstruct_c09_from_ordered_12(
+                &arr,
+                gain_milli,
+                integration_us,
+                calibration,
+            )
+            .map_err(|e| e.to_string())
+        }
+        _ => Err(format!(
+            "Unsupported channel layout '{channel_layout}' with {} channels",
+            channels.len()
+        )),
+    }
+}
+
+#[tauri::command]
+pub fn reconstruct_spectrum_frame(
+    request: ReconstructFrameRequest,
+) -> Result<ReconstructedFrameResponse, String> {
+    let cal = parse_calibration_factors(request.calibration_factors.as_deref());
+    let rec = run_frame_reconstruction(
+        &request.channels,
+        &request.channel_layout,
+        request.gain_milli,
+        request.integration_us,
+        cal.as_ref(),
+    )?;
+    Ok(ReconstructedFrameResponse {
+        algorithm: rec.algorithm,
+        model_id: rec.model_id,
+        calibration_applied: rec.calibration_applied,
+        points: rec.points,
+        peak_nm: rec.peak_nm,
+        direct_ra: rec.direct_ra,
+        lux: rec.lux,
+        cct_k: rec.cct_k,
+        duv: rec.duv,
+        xy: rec.xy,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconstructSummaryBatchRequest {
+    channel_layout: String,
+    calibration_factors: Option<Vec<u32>>,
+    frames: Vec<ReconstructBatchFrame>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconstructBatchFrame {
+    channels: Vec<u16>,
+    gain_milli: u32,
+    integration_us: u32,
+}
+
+#[tauri::command]
+pub fn reconstruct_spectrum_summary_batch(
+    request: ReconstructSummaryBatchRequest,
+) -> Vec<ReconstructedSummaryItem> {
+    let cal = parse_calibration_factors(request.calibration_factors.as_deref());
+    request
+        .frames
+        .iter()
+        .map(|frame| {
+            match run_frame_reconstruction(
+                &frame.channels,
+                &request.channel_layout,
+                frame.gain_milli,
+                frame.integration_us,
+                cal.as_ref(),
+            ) {
+                Ok(rec) => ReconstructedSummaryItem {
+                    peak_nm: Some(rec.peak_nm),
+                    direct_ra: rec.direct_ra,
+                    lux: rec.lux,
+                    cct_k: rec.cct_k,
+                    duv: rec.duv,
+                },
+                Err(_) => ReconstructedSummaryItem {
+                    peak_nm: None,
+                    direct_ra: None,
+                    lux: None,
+                    cct_k: None,
+                    duv: None,
+                },
+            }
+        })
+        .collect()
+}
+
+const RECORDER_PROGRESS_EVENT: &str = "recorder-download-progress";
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecorderDownloadProgress {
+    kind: &'static str,
+    loaded: u32,
+    total: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpectrumRecorderStatusPayload {
+    interval_seconds: u32,
+    flush_samples: u32,
+    batches: u32,
+    records: u32,
+    capacity: u32,
+    retention_seconds: u32,
+    last_error: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedSpectrumRecord {
+    boot_id: u32,
+    first_slot_ms: u32,
+    sample_index: u32,
+    timestamp_ms: u32,
+    elapsed_ms: u32,
+    interval_seconds: u32,
+    gain_milli: u32,
+    integration_us: u32,
+    channels: [u16; 18],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedSpectrumRecordsResponse {
+    status: SpectrumRecorderStatusPayload,
+    records: Vec<DownloadedSpectrumRecord>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlantRecorderStatusPayload {
+    records: u32,
+    capacity: u32,
+    retention_seconds: u32,
+    batches: u32,
+    last_error: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedPlantSample {
+    session_id: u32,
+    elapsed_ms: u64,
+    timestamp_ms: u32,
+    ppfd: f64,
+    dose: f64,
+    model_id: u32,
+    calibration_id: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedPlantRecordsResponse {
+    status: PlantRecorderStatusPayload,
+    samples: Vec<DownloadedPlantSample>,
+}
+
+fn read_le_u32(bytes: &[u8], word_index: usize) -> u32 {
+    let offset = word_index * 4;
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn read_le_i32(bytes: &[u8], word_index: usize) -> i32 {
+    let offset = word_index * 4;
+    i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn decode_spectrum_status(bytes: &[u8]) -> Result<SpectrumRecorderStatusPayload, String> {
+    if bytes.len() != 13 * 4 {
+        return Err("Invalid spectrum recorder status length".into());
+    }
+    Ok(SpectrumRecorderStatusPayload {
+        interval_seconds: read_le_u32(bytes, 0),
+        flush_samples: read_le_u32(bytes, 1),
+        batches: read_le_u32(bytes, 2),
+        records: read_le_u32(bytes, 3),
+        capacity: read_le_u32(bytes, 5),
+        retention_seconds: read_le_u32(bytes, 7),
+        last_error: read_le_i32(bytes, 8),
+    })
+}
+
+#[tauri::command]
+pub async fn download_spectrum_records(
+    app: AppHandle,
+    state: State<'_, MeasurementState>,
+) -> Result<DownloadedSpectrumRecordsResponse, String> {
+    let mut guard = state.lock().await;
+    let limit = Duration::from_secs(4);
+    let expected_bytes = match guard
+        .live
+        .manage(device_core::ManagementRequest::RecorderStatus, limit)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(guard.handle_session_error(&app, error).await),
+    };
+    let expected = decode_spectrum_status(&expected_bytes)?;
+    let _ = app.emit(
+        RECORDER_PROGRESS_EVENT,
+        RecorderDownloadProgress {
+            kind: "spectrum",
+            loaded: 0,
+            total: expected.records,
+        },
+    );
+
+    let mut raw_rows: Vec<(u32, u32, u32, u32, u32, u32, u32, [u16; 18])> =
+        Vec::with_capacity(expected.records as usize);
+    let mut batch = 0u32;
+    let mut row = 0u32;
+    let mut use_legacy_split = false;
+    let mut second_half = false;
+
+    loop {
+        if !use_legacy_split {
+            match guard
+                .live
+                .manage(
+                    device_core::ManagementRequest::ReadRecorderFull { batch, row },
+                    limit,
+                )
+                .await
+            {
+                Ok(data) => {
+                    if data.len() != 364 {
+                        return Err("Invalid spectrum recorder page length".into());
+                    }
+                    let count = read_le_u32(&data, 12) as usize;
+                    let next_batch = read_le_u32(&data, 9);
+                    let next_row = read_le_u32(&data, 10);
+                    let done = read_le_u32(&data, 11) != 0;
+                    let boot_id = read_le_u32(&data, 14);
+                    let first_slot_ms = read_le_u32(&data, 15);
+                    let interval_seconds = read_le_u32(&data, 16);
+                    let gain_milli = read_le_u32(&data, 17);
+                    let integration_us = read_le_u32(&data, 18);
+                    if count > 8 {
+                        return Err("Invalid spectrum recorder row count".into());
+                    }
+                    for frame in 0..count {
+                        let base = 76 + frame * 36;
+                        let mut channels = [0u16; 18];
+                        for ch in 0..18 {
+                            channels[ch] = u16::from_le_bytes([
+                                data[base + ch * 2],
+                                data[base + ch * 2 + 1],
+                            ]);
+                        }
+                        let ts = first_slot_ms
+                            .wrapping_add((frame as u32).wrapping_mul(interval_seconds).wrapping_mul(1000));
+                        raw_rows.push((
+                            boot_id,
+                            first_slot_ms,
+                            frame as u32,
+                            ts,
+                            interval_seconds,
+                            gain_milli,
+                            integration_us,
+                            channels,
+                        ));
+                    }
+                    if raw_rows.len() > expected.records as usize {
+                        return Err("Spectrum records changed during download".into());
+                    }
+                    let _ = app.emit(
+                        RECORDER_PROGRESS_EVENT,
+                        RecorderDownloadProgress {
+                            kind: "spectrum",
+                            loaded: raw_rows.len() as u32,
+                            total: expected.records,
+                        },
+                    );
+                    if done {
+                        break;
+                    }
+                    if count == 0 || (batch == next_batch && row == next_row) {
+                        return Err("Spectrum recorder cursor did not advance".into());
+                    }
+                    batch = next_batch;
+                    row = next_row;
+                    continue;
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported) =>
+                {
+                    use_legacy_split = true;
+                }
+                Err(error) => return Err(guard.handle_session_error(&app, error).await),
+            }
+        }
+
+        let data = match guard
+            .live
+            .manage(
+                device_core::ManagementRequest::ReadRecorder {
+                    batch,
+                    row,
+                    second_half,
+                },
+                limit,
+            )
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(guard.handle_session_error(&app, error).await),
+        };
+        if data.len() < 72 {
+            return Err("Invalid spectrum recorder page length".into());
+        }
+        let count = read_le_u32(&data, 12) as usize;
+        if count > 4 || data.len() != 72 + count * 36 {
+            return Err("Invalid spectrum recorder page length".into());
+        }
+        let next_batch = read_le_u32(&data, 9);
+        let next_row = read_le_u32(&data, 10);
+        let done = read_le_u32(&data, 11) != 0;
+        let boot_id = read_le_u32(&data, 13);
+        let first_slot_ms = read_le_u32(&data, 14);
+        let interval_seconds = read_le_u32(&data, 15);
+        let gain_milli = read_le_u32(&data, 16);
+        let integration_us = read_le_u32(&data, 17);
+        for frame in 0..count {
+            let sample_index = frame as u32 + if second_half { 4 } else { 0 };
+            let base = 72 + frame * 36;
+            let mut channels = [0u16; 18];
+            for ch in 0..18 {
+                channels[ch] = u16::from_le_bytes([data[base + ch * 2], data[base + ch * 2 + 1]]);
+            }
+            let ts = first_slot_ms
+                .wrapping_add(sample_index.wrapping_mul(interval_seconds).wrapping_mul(1000));
+            raw_rows.push((
+                boot_id,
+                first_slot_ms,
+                sample_index,
+                ts,
+                interval_seconds,
+                gain_milli,
+                integration_us,
+                channels,
+            ));
+        }
+        if raw_rows.len() > expected.records as usize {
+            return Err("Spectrum records changed during download".into());
+        }
+        let _ = app.emit(
+            RECORDER_PROGRESS_EVENT,
+            RecorderDownloadProgress {
+                kind: "spectrum",
+                loaded: raw_rows.len() as u32,
+                total: expected.records,
+            },
+        );
+        if done {
+            break;
+        }
+        let same_cursor = batch == next_batch && row == next_row;
+        if same_cursor && (second_half || count != 4) {
+            return Err("Spectrum recorder cursor did not advance".into());
+        }
+        second_half = same_cursor;
+        batch = next_batch;
+        row = next_row;
+    }
+
+    let final_bytes = match guard
+        .live
+        .manage(device_core::ManagementRequest::RecorderStatus, limit)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(guard.handle_session_error(&app, error).await),
+    };
+    let final_status = decode_spectrum_status(&final_bytes)?;
+    if raw_rows.len() != expected.records as usize
+        || final_status.records != expected.records
+        || final_status.batches != expected.batches
+    {
+        return Err("Spectrum records changed during download".into());
+    }
+
+    let mut base_by_boot = std::collections::HashMap::<u32, u32>::new();
+    let records = raw_rows
+        .into_iter()
+        .map(
+            |(
+                boot_id,
+                first_slot_ms,
+                sample_index,
+                timestamp_ms,
+                interval_seconds,
+                gain_milli,
+                integration_us,
+                channels,
+            )| {
+                let base_ts = *base_by_boot.entry(boot_id).or_insert(timestamp_ms);
+                let elapsed_ms = timestamp_ms.wrapping_sub(base_ts);
+                DownloadedSpectrumRecord {
+                    boot_id,
+                    first_slot_ms,
+                    sample_index,
+                    timestamp_ms,
+                    elapsed_ms,
+                    interval_seconds,
+                    gain_milli,
+                    integration_us,
+                    channels,
+                }
+            },
+        )
+        .collect();
+
+    Ok(DownloadedSpectrumRecordsResponse {
+        status: final_status,
+        records,
+    })
+}
+
+#[tauri::command]
+pub async fn download_plant_records(
+    device_id: String,
+    serial: String,
+    app: AppHandle,
+    state: State<'_, MeasurementState>,
+) -> Result<DownloadedPlantRecordsResponse, String> {
+    let mut guard = state.lock().await;
+    if guard.connected_id.as_deref() != Some(device_id.as_str())
+        || guard.connected_serial.as_deref() != Some(serial.as_str())
+    {
+        return Err("Active instrument changed before reading PPFD records".into());
+    }
+    let limit = Duration::from_secs(4);
+    let mut batch = 0u32;
+    let mut row = 0u32;
+    let mut expected: Option<u32> = None;
+    let mut status_out: Option<PlantRecorderStatusPayload> = None;
+    let mut samples = Vec::<DownloadedPlantSample>::new();
+
+    loop {
+        let data = match guard
+            .live
+            .manage(
+                device_core::ManagementRequest::ReadPlantRecorder { batch, row },
+                limit,
+            )
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(guard.handle_session_error(&app, error).await),
+        };
+        if data.len() != 364 {
+            return Err("Invalid PPFD recorder page length".into());
+        }
+        let count = read_le_u32(&data, 12) as usize;
+        let total = read_le_u32(&data, 3);
+        let next_batch = read_le_u32(&data, 9);
+        let next_row = read_le_u32(&data, 10);
+        let done = read_le_u32(&data, 11) != 0;
+        let session_id = read_le_u32(&data, 14);
+        let first_slot_ms = read_le_u32(&data, 15);
+        let interval_s = read_le_u32(&data, 16);
+        let gain_milli = read_le_u32(&data, 17);
+        if read_le_u32(&data, 0) != 60
+            || read_le_u32(&data, 1) != 1
+            || count > 8
+            || (count > 0 && (interval_s != 60 || gain_milli != 0))
+        {
+            return Err("Invalid PPFD recorder page header".into());
+        }
+        if expected.is_none() {
+            expected = Some(total);
+            status_out = Some(PlantRecorderStatusPayload {
+                records: total,
+                capacity: read_le_u32(&data, 5),
+                retention_seconds: read_le_u32(&data, 8),
+                batches: read_le_u32(&data, 2),
+                last_error: read_le_i32(&data, 13),
+            });
+            samples.reserve(total as usize);
+        }
+        let expected_total = expected.unwrap();
+        if total != expected_total {
+            return Err("PPFD records changed during download".into());
+        }
+        for i in 0..count {
+            let offset = 76 + i * 36;
+            let field = |idx: usize| {
+                u32::from_le_bytes(data[offset + idx * 4..offset + idx * 4 + 4].try_into().unwrap())
+            };
+            let elapsed_ms = u64::from(field(0)) * 1000;
+            let timestamp_ms = first_slot_ms.wrapping_add((i as u32).wrapping_mul(interval_s).wrapping_mul(1000));
+            let ppfd = f64::from(field(1)) / 1000.0;
+            let dose_u64 = u64::from(field(2)) | (u64::from(field(3)) << 32);
+            let dose = (dose_u64 as f64) / 1e6;
+            samples.push(DownloadedPlantSample {
+                session_id,
+                elapsed_ms,
+                timestamp_ms,
+                ppfd,
+                dose,
+                model_id: field(4),
+                calibration_id: field(5),
+            });
+        }
+        if samples.len() > expected_total as usize {
+            return Err("PPFD records changed during download".into());
+        }
+        let _ = app.emit(
+            RECORDER_PROGRESS_EVENT,
+            RecorderDownloadProgress {
+                kind: "plant",
+                loaded: samples.len() as u32,
+                total: expected_total,
+            },
+        );
+        if done {
+            if samples.len() != expected_total as usize {
+                return Err("Incomplete PPFD recorder download".into());
+            }
+            break;
+        }
+        if count == 0 || (batch == next_batch && row == next_row) {
+            return Err("PPFD recorder cursor did not advance".into());
+        }
+        batch = next_batch;
+        row = next_row;
+    }
+
+    Ok(DownloadedPlantRecordsResponse {
+        status: status_out.unwrap_or(PlantRecorderStatusPayload {
+            records: 0,
+            capacity: 0,
+            retention_seconds: 0,
+            batches: 0,
+            last_error: 0,
+        }),
+        samples,
+    })
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]

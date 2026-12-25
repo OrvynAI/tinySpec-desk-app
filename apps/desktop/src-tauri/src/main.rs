@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_update;
 mod measurement;
 mod queries;
 mod releases;
@@ -7,9 +8,10 @@ mod sdk_package;
 
 use device_core::DriverRegistry;
 use measurement::{
-    connect_tinyspec, disconnect_tinyspec, manage_tinyspec, read_blue_light_screening,
-    read_flicker_waveform, read_glass_measurement, read_ir_detection, read_live_metric,
-    read_live_spectrum, scan_tinyspec, MeasurementState,
+    connect_tinyspec, disconnect_tinyspec, download_plant_records, download_spectrum_records,
+    manage_tinyspec, read_blue_light_screening, read_flicker_waveform, read_glass_measurement,
+    read_ir_detection, read_live_metric, read_live_spectrum, reconstruct_spectrum_frame,
+    reconstruct_spectrum_summary_batch, scan_tinyspec, MeasurementState,
 };
 use tauri::Manager;
 
@@ -23,6 +25,7 @@ fn main() {
         .manage(drivers)
         .manage(releases::UpgradeLock::default())
         .manage(releases::LocalSdkStore::default())
+        .manage(app_update::AppUpdateLock::default())
         .manage(
             reqwest::Client::builder()
                 .no_proxy()
@@ -34,6 +37,9 @@ fn main() {
         .manage(MeasurementState::default())
         .invoke_handler(tauri::generate_handler![
             scan_tinyspec,
+            app_update::check_app_update,
+            app_update::download_and_install_app_update,
+            releases::check_cos_release,
             releases::check_sdk_releases,
             releases::open_sdk_releases,
             releases::open_sdk_archive_download,
@@ -59,6 +65,10 @@ fn main() {
             read_blue_light_screening,
             read_glass_measurement,
             read_ir_detection,
+            reconstruct_spectrum_frame,
+            reconstruct_spectrum_summary_batch,
+            download_spectrum_records,
+            download_plant_records,
             disconnect_tinyspec
         ])
         .setup(|app| {

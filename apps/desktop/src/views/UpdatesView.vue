@@ -14,11 +14,12 @@ import {
   Usb,
   Wifi,
 } from '@lucide/vue'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
 import { useToast } from '../composables/useToast'
+import { useUpdates } from '../composables/useUpdates'
 import {
   checkSdkReleases,
   clearLocalSdkPackage,
@@ -69,16 +70,44 @@ const {
   lastConnectedId,
   disconnect,
 } = useInstrument()
+const {
+  cosFirmwareStatus,
+  checkingCosFirmware,
+  firmwareReminder,
+  checkCosFirmwareNow,
+} = useUpdates()
 
-const sources = [
+const cosSource = {
+  name: 'COS',
+  url: 'https://tinspec-1391837347.cos.ap-guangzhou.myqcloud.com/firmware/latest.json',
+}
+
+const mirrorSources = [
   { name: 'Gitee', url: 'https://gitee.com/orvyn/tinySpec/releases' },
   { name: 'GitHub', url: 'https://github.com/OrvynAI/tinySpec/releases' },
 ]
 
+const sources = [cosSource, ...mirrorSources]
+
 const results = ref<RepositoryStatus[]>([])
 const checking = ref(false)
 const checkError = ref('')
-const selectedSource = ref(sources[0].name)
+const selectedSource = ref(cosSource.name)
+
+watch(
+  cosFirmwareStatus,
+  (status) => {
+    if (!status) return
+    results.value = [
+      status,
+      ...results.value.filter(item => item.name !== cosSource.name),
+    ]
+    if (status.release && selectedSource.value !== 'Local') {
+      selectedSource.value = cosSource.name
+    }
+  },
+  { immediate: true },
+)
 
 const localPackage = ref<LocalSdkPackageInfo | null>(null)
 const importingLocal = ref(false)
@@ -282,10 +311,25 @@ function sourceStatus(name: string) {
 }
 
 function describeError(code: string | null) {
+  if (code === 'noUpdates') return copy.value.updates.errors.noUpdates
   if (code === 'missing') return copy.value.updates.errors.missing
   if (code === 'rateLimited') return copy.value.updates.errors.rateLimited
   if (code === 'metadata') return copy.value.updates.errors.metadata
   return copy.value.updates.errors.network
+}
+
+function sourceDisplayName(name: string) {
+  return name === 'COS' ? copy.value.updates.cosName : name
+}
+
+function selectPreferredRemoteSource() {
+  if (selectedSource.value === 'Local') return
+  const preferred = sources.find(source => Boolean(sourceStatus(source.name)?.release))
+  if (preferred) {
+    selectedSource.value = preferred.name
+  } else if (!sources.some(source => source.name === selectedSource.value)) {
+    selectedSource.value = cosSource.name
+  }
 }
 
 const activeRelease = computed(() =>
@@ -961,12 +1005,23 @@ async function removeLocalPackage() {
   }
 }
 
+async function checkCos() {
+  if (!isDesktopRuntime() || checkingCosFirmware.value || installing.value) return
+  await checkCosFirmwareNow()
+}
+
 async function check() {
   if (checking.value || installing.value) return
   checking.value = true
   checkError.value = ''
   try {
-    results.value = await checkSdkReleases()
+    const next = await checkSdkReleases()
+    results.value = next
+    const cosItem = next.find(item => item.name === cosSource.name)
+    if (cosItem) {
+      cosFirmwareStatus.value = cosItem
+    }
+    selectPreferredRemoteSource()
   } catch {
     checkError.value = copy.value.updates.checkError
   } finally {
@@ -1139,6 +1194,11 @@ onMounted(async () => {
     localPackage.value = existing
     selectedSource.value = 'Local'
   }
+  void checkCos()
+})
+
+onActivated(() => {
+  void checkCos()
 })
 
 onUnmounted(() => {
@@ -1170,9 +1230,97 @@ onUnmounted(() => {
 
     <div v-if="checkError" class="banner banner-danger" role="alert">{{ checkError }}</div>
 
-    <!-- Mirror Cards -->
+    <!-- Connected Instrument Firmware Update Reminder -->
+    <div v-if="firmwareReminder" class="banner banner-warning" role="status">
+      <strong>{{ copy.updates.firmwareReminder.bannerTitle(firmwareReminder.tag) }}</strong>
+      —
+      {{
+        copy.updates.firmwareReminder.bannerDetail(
+          firmwareReminder.currentRuntime,
+          firmwareReminder.currentApp,
+          firmwareReminder.runtimeVersion,
+          firmwareReminder.appVersion,
+        )
+      }}
+    </div>
+
+    <!-- Primary COS Firmware Source (auto-checked on enter) -->
+    <section class="panel" aria-live="polite">
+      <header class="panel-header">
+        <div class="panel-title">
+          <DownloadCloud :size="15" aria-hidden="true" />
+          <h2>{{ sourceDisplayName(cosSource.name) }}</h2>
+          <span class="badge badge-accent">{{ copy.updates.primaryBadge }}</span>
+          <span
+            v-if="sourceStatus(cosSource.name)?.release"
+            class="badge badge-success mono"
+          >
+            {{ sourceStatus(cosSource.name)?.release?.tag }}
+          </span>
+          <span
+            v-if="(sourceStatus(cosSource.name)?.release?.layouts?.length ?? 0) > 1"
+            class="badge badge-accent mono"
+          >
+            legacy + ble-v2
+          </span>
+        </div>
+        <a
+          :href="cosSource.url"
+          @click="openReleasePage($event, cosSource.name)"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-xs btn-ghost"
+        >
+          {{ copy.updates.openIndex }}
+          <ExternalLink :size="12" aria-hidden="true" />
+        </a>
+      </header>
+
+      <div class="panel-body">
+        <dl v-if="sourceStatus(cosSource.name)?.release" class="kv-list">
+          <div class="kv-row">
+            <dt>{{ copy.updates.runtimeVer }}</dt>
+            <dd>{{ sourceStatus(cosSource.name)?.release?.runtimeVersion }}</dd>
+          </div>
+          <div class="kv-row">
+            <dt>{{ copy.updates.appVer }}</dt>
+            <dd>v{{ sourceStatus(cosSource.name)?.release?.appVersion }}</dd>
+          </div>
+          <div class="kv-row">
+            <dt>{{ copy.updates.minApi }}</dt>
+            <dd>{{ sourceStatus(cosSource.name)?.release?.minRuntimeApi }}</dd>
+          </div>
+          <div class="kv-row">
+            <dt>{{ copy.updates.bootProfile }}</dt>
+            <dd class="mono">
+              <template v-if="(sourceStatus(cosSource.name)?.release?.layouts?.length ?? 0) > 1">
+                {{ sourceStatus(cosSource.name)?.release?.layouts?.map(item => `${item.layout}: ${item.bootProfileId}`).join(' · ') }}
+              </template>
+              <template v-else>
+                {{ sourceStatus(cosSource.name)?.release?.bootProfileId }}
+              </template>
+            </dd>
+          </div>
+          <div class="kv-row">
+            <dt>{{ copy.updates.pkgSize }}</dt>
+            <dd>{{ formatNumber((sourceStatus(cosSource.name)?.release?.packageBytes ?? 0) / 1024, 1, ' KB') }}</dd>
+          </div>
+        </dl>
+        <p v-else-if="checkingCosFirmware || checking" class="panel-subtitle">
+          {{ copy.updates.checkingCos }}
+        </p>
+        <p v-else-if="sourceStatus(cosSource.name)" class="panel-subtitle">
+          {{ describeError(sourceStatus(cosSource.name)?.error ?? null) }}
+        </p>
+        <p v-else class="panel-subtitle">
+          {{ copy.updates.checkingCos }}
+        </p>
+      </div>
+    </section>
+
+    <!-- Fallback Mirror Cards (Gitee & GitHub) -->
     <div class="split-equal" aria-live="polite">
-      <section v-for="source in sources" :key="source.name" class="panel">
+      <section v-for="source in mirrorSources" :key="source.name" class="panel">
         <header class="panel-header">
           <div class="panel-title">
             <DownloadCloud :size="15" aria-hidden="true" />
@@ -1447,7 +1595,7 @@ onUnmounted(() => {
                 {{ copy.updates.localSourceOption(localPackage.release.tag) }}
               </option>
               <option v-for="source in sources" :key="source.name" :value="source.name">
-                {{ source.name }}
+                {{ source.name === 'COS' ? copy.updates.cosSourceOption : source.name }}
               </option>
             </select>
           </label>

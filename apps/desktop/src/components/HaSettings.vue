@@ -5,13 +5,16 @@ import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
 import { useToast } from '../composables/useToast'
 import {
+  configureMqttSleep,
   readConnectionStatus,
   readMqttDiagnostics,
+  readMqttSleepStatus,
   readMqttStatus,
   setDevicePage,
   setMqttEnabled,
   type ConnectionStatus,
   type MqttDiagnostics,
+  type MqttSleepStatus,
   type MqttStatus,
 } from '../services/desktop'
 
@@ -50,6 +53,32 @@ function clearResumeTimer() {
 const connectionStatus = ref<ConnectionStatus | null>(null)
 const mqttStatus = ref<MqttStatus | null>(null)
 const mqttDiag = ref<MqttDiagnostics | null>(null)
+const mqttSleep = ref<MqttSleepStatus | null | undefined>()
+const sleepInterval = ref(60)
+const sleepConfigured = ref(false)
+const SLEEP_PRESETS = [60, 300, 600, 1800] as const
+
+const sleepIntervalValid = computed(
+  () => Number.isInteger(sleepInterval.value) && sleepInterval.value >= 15 && sleepInterval.value <= 3600,
+)
+const sleepIntervalDirty = computed(
+  () => Boolean(mqttSleep.value && sleepInterval.value !== mqttSleep.value.intervalS),
+)
+
+watch(
+  mqttSleep,
+  (value, previous) => {
+    if (!value) {
+      sleepConfigured.value = false
+      return
+    }
+    if (!sleepConfigured.value || previous?.intervalS !== value.intervalS) {
+      sleepInterval.value = value.intervalS
+      sleepConfigured.value = true
+    }
+  },
+  { immediate: true },
+)
 
 const mqttActive = computed(() => connectionStatus.value?.mqtt ?? mqttStatus.value)
 const mqttConfigured = computed(() => {
@@ -142,6 +171,11 @@ async function refresh() {
     } else {
       mqttDiag.value = null
     }
+    if (supportsMqtt.value && typeof readMqttSleepStatus === 'function') {
+      mqttSleep.value = await readMqttSleepStatus().catch(() => null)
+    } else {
+      mqttSleep.value = null
+    }
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -193,6 +227,27 @@ async function setPublishing(enabled: boolean) {
   )
 }
 
+async function setSleepReporting(enabled: boolean, intervalS: number, successMsg: string) {
+  await runAction(async () => {
+    mqttSleep.value = await configureMqttSleep(enabled, intervalS)
+  }, successMsg)
+}
+
+function toggleSleepReporting() {
+  if (!mqttSleep.value) return
+  const next = !mqttSleep.value.enabled
+  void setSleepReporting(
+    next,
+    mqttSleep.value.intervalS,
+    next ? copy.value.ha.sleepEnabledMsg : copy.value.ha.sleepDisabledMsg,
+  )
+}
+
+function saveSleepInterval() {
+  if (!mqttSleep.value || !sleepIntervalValid.value) return
+  void setSleepReporting(mqttSleep.value.enabled, sleepInterval.value, copy.value.ha.sleepIntervalSavedMsg)
+}
+
 function refreshVisibleStatus() {
   if (document.visibilityState === 'visible') void refresh()
 }
@@ -224,7 +279,10 @@ watch(
   () => [connected.value, props.supported],
   ([isConnected]) => {
     if (isConnected) void refresh()
-    else clearResumeTimer()
+    else {
+      clearResumeTimer()
+      mqttSleep.value = undefined
+    }
   },
 )
 </script>
@@ -455,6 +513,95 @@ watch(
         </div>
       </section>
     </div>
+
+    <!-- 3. Low-power sleep MQTT reporting (Runtime r111+) -->
+    <section v-if="mqttConfigured && supportsMqtt" class="panel">
+      <header class="panel-header">
+        <div class="panel-title-group">
+          <h2 class="panel-title">{{ copy.ha.sleepTitle }}</h2>
+          <p class="panel-subtitle">{{ copy.ha.sleepDesc }}</p>
+        </div>
+        <span
+          v-if="mqttSleep"
+          class="badge"
+          :class="mqttSleep.enabled ? 'badge-success' : ''"
+        >
+          <span class="status-dot" aria-hidden="true"></span>
+          {{
+            mqttSleep.enabled
+              ? `${copy.ha.sleepEnabledBadge} · ${mqttSleep.intervalS} ${copy.ha.intervalUnit}`
+              : copy.ha.sleepDisabledBadge
+          }}
+        </span>
+      </header>
+      <div class="panel-body ha-panel-body">
+        <div v-if="mqttSleep === null" class="banner banner-warning">
+          {{ copy.ha.sleepUnsupported }}
+        </div>
+        <p v-else-if="mqttSleep === undefined" class="muted">
+          {{ copy.ha.sleepLoading }}
+        </p>
+        <div v-else class="setting-list">
+          <div class="setting-row">
+            <div class="setting-info">
+              <strong id="ha-sleep-enabled-label">{{ copy.ha.sleepToggle }}</strong>
+              <span>{{ copy.ha.sleepToggleHint }}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              class="switch"
+              aria-labelledby="ha-sleep-enabled-label"
+              :aria-checked="mqttSleep.enabled"
+              :disabled="busy"
+              @click="toggleSleepReporting"
+            ><span class="switch-thumb"></span></button>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <label for="ha-sleep-interval"><strong>{{ copy.ha.sleepInterval }}</strong></label>
+              <span>{{ copy.ha.sleepIntervalHint }}</span>
+            </div>
+            <div class="ha-sleep-controls">
+              <div class="segmented ha-sleep-presets" role="group" :aria-label="copy.ha.sleepInterval">
+                <button
+                  v-for="preset in SLEEP_PRESETS"
+                  :key="preset"
+                  type="button"
+                  :aria-pressed="sleepInterval === preset"
+                  :disabled="busy"
+                  @click="sleepInterval = preset"
+                >
+                  {{ preset }} {{ copy.ha.intervalUnit }}
+                </button>
+              </div>
+              <input
+                id="ha-sleep-interval"
+                v-model.number="sleepInterval"
+                class="input mono ha-sleep-input"
+                type="number"
+                min="15"
+                max="3600"
+                step="1"
+                :disabled="busy"
+              />
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="busy || !sleepIntervalDirty || !sleepIntervalValid"
+                @click="saveSleepInterval"
+              >
+                {{ copy.ha.sleepSaveInterval }}
+              </button>
+            </div>
+          </div>
+          <p v-if="mqttSleep.enabled && !mqttActive?.enabled" class="banner banner-warning ha-sleep-note" role="status">
+            {{ copy.ha.sleepRequiresMqttHint }}
+          </p>
+          <p class="ha-hint">{{ copy.ha.sleepBehaviorNote }}</p>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -525,9 +672,33 @@ watch(
   border-top: 1px solid var(--border-subtle);
 }
 
+.ha-sleep-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.ha-sleep-presets {
+  flex-wrap: wrap;
+}
+
+.ha-sleep-input {
+  width: 6.5rem;
+}
+
+.ha-sleep-note {
+  margin: 8px 0;
+  font-size: 12.5px;
+}
+
 @media (max-width: 820px) {
   .ha-status-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .ha-sleep-controls {
+    justify-content: flex-start;
   }
 }
 </style>

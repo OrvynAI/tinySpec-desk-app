@@ -47,7 +47,7 @@ APPLE_SIGNING_IDENTITY=- pnpm --filter @xanjee/desktop tauri build --target aarc
 APPLE_SIGNING_IDENTITY=- pnpm --filter @xanjee/desktop tauri build --target x86_64-apple-darwin --bundles dmg
 ```
 
-两个 DMG 分别位于 `target/aarch64-apple-darwin/release/bundle/dmg/` 和 `target/x86_64-apple-darwin/release/bundle/dmg/`。签名检查、安装验收和三仓上传步骤见 [发行版与安装包](AGENTS.md#发行版与安装包)。
+两个 DMG 分别位于 `target/aarch64-apple-darwin/release/bundle/dmg/` 和 `target/x86_64-apple-darwin/release/bundle/dmg/`。签名检查、安装验收和GitHub、Gitee 两仓上传步骤见 [发行版与安装包](AGENTS.md#发行版与安装包)。
 
 ### Windows x64 安装包
 
@@ -79,3 +79,7 @@ XWIN_ARCH=x86_64 pnpm --filter @xanjee/desktop tauri build --runner cargo-xwin -
 现有更新页自动适配IAP 0.3.1的Runtime高速通道和r90 ble-v2的App高速通道，保留旧固件兼容入口。macOS原生Rust实板验证：343 KB App约14.3秒、1.57 MB Runtime约60.2秒（传输、校验与等待重启），随后已核对启动状态。使用与实际布局及RAM配对的SDK/统一固件包。源码实现与实测范围见[BLE高速升级](docs/compatibility/tinyspec-ble-fast-update.md)；安装包发行独立管理。
 
 Runtime r91 起可在更新页直接选择处于蓝牙页的仪器，自动进入IAP、重连更新并通过蓝牙核验Runtime启动，全程无需USB通信；需选择配套r91或更新的固件包。原生实板完整闭环约73.9秒（1.58 MB Runtime），详见上述兼容记录。
+
+## 安装包 COS 管理
+
+每次正式发行将三个桌面安装包和校验文件同时发布到GitHub、Gitee 两仓 Release 与腾讯云 COS，按版本保存并在校验后更新固定清单。工具、清单契约及操作顺序见 [COS 发布说明](docs/SOFTWARE_COS.md)。软件配置中可管理启动更新检查与固件提醒。

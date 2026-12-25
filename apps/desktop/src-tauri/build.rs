@@ -1,6 +1,9 @@
 fn main() {
     let commands = &[
         "scan_tinyspec",
+        "check_app_update",
+        "download_and_install_app_update",
+        "check_cos_release",
         "check_sdk_releases",
         "open_sdk_releases",
         "open_sdk_archive_download",
@@ -26,6 +29,10 @@ fn main() {
         "read_blue_light_screening",
         "read_glass_measurement",
         "read_ir_detection",
+        "reconstruct_spectrum_frame",
+        "reconstruct_spectrum_summary_batch",
+        "download_spectrum_records",
+        "download_plant_records",
         "disconnect_tinyspec",
     ];
     let manifest = tauri_build::AppManifest::new().commands(commands);

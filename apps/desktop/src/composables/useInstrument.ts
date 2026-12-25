@@ -5,6 +5,7 @@ import {
   isDesktopRuntime,
   onInstrumentConnectionLost,
   readDevicePower,
+  decodeRtcEnabled,
   decodeRtcStatus,
   decodeRtcTimezone,
   type ConnectionLostEvent,
@@ -77,6 +78,8 @@ watch(autoSyncPage, (val) => {
 
 const backgroundWindowSupported = ref<boolean | null>(null)
 const flashSessionActive = ref(false)
+const recorderDownloadActive = ref(false)
+const pollingSuspended = computed(() => flashSessionActive.value || recorderDownloadActive.value)
 let lastWindowMask = 0
 let nextWindowRenewAt = 0
 
@@ -132,11 +135,22 @@ const powerState = ref<'loading' | 'unsupported' | 'error' | 'ready'>('loading')
 let powerSupported: boolean | undefined
 let nextPowerRead = 0
 const rtc = ref<RtcStatus | null | undefined>()
+const rtcEnabled = ref<boolean | null | undefined>()
 const rtcTimezone = ref<number | null | undefined>()
 const rtcError = ref('')
 const rtcBusy = ref(false)
 let nextRtcRead = 0
 let rtcOperation = 0
+
+async function loadRtcEnabled(generation: number) {
+  if (!connected.value || rtcEnabled.value !== undefined) return
+  try {
+    const enabled = decodeRtcEnabled(await requestManagement({ action: 'rtcEnabled', deviceId: lastConnectedId.value }))
+    if (generation === pollingGeneration) rtcEnabled.value = enabled
+  } catch {
+    if (generation === pollingGeneration) rtcEnabled.value = null
+  }
+}
 
 async function loadRtcTimezone(generation: number) {
   if (!connected.value || rtcTimezone.value !== undefined) return
@@ -191,6 +205,39 @@ async function setRtcTimezone(offsetMinutes: number) {
   }
 }
 
+async function setRtcEnabled(enabled: boolean) {
+  if (!connected.value || rtcBusy.value) return
+  const generation = pollingGeneration
+  const operation = ++rtcOperation
+  rtcBusy.value = true
+  rtcError.value = ''
+  try {
+    const saved = decodeRtcEnabled(
+      await requestManagement({
+        action: 'rtcEnabled',
+        deviceId: lastConnectedId.value,
+        serial: instrument.value?.serialNumber ?? '',
+        enabled,
+      }),
+    )
+    if (generation !== pollingGeneration) return
+    rtcEnabled.value = saved
+    const status = decodeRtcStatus(
+      await requestManagement({ action: 'rtcStatus', deviceId: lastConnectedId.value }),
+    )
+    if (generation === pollingGeneration) {
+      rtc.value = status
+      if (saved === true) nextRtcRead = 0
+    }
+  } catch (cause) {
+    if (generation !== pollingGeneration) return
+    if (handleTransportFailure(cause)) return
+    rtcError.value = String(cause)
+  } finally {
+    if (operation === rtcOperation) rtcBusy.value = false
+  }
+}
+
 function syncRtc() {
   return operateRtc({ action: 'rtcSync', deviceId: lastConnectedId.value, serial: instrument.value?.serialNumber ?? '', automatic: false })
 }
@@ -200,16 +247,20 @@ function configureRtc(sources: number, interval: number) {
 }
 
 async function pollRtc() {
-  if (!isDesktopRuntime() || rtc.value === null || rtcBusy.value || flashSessionActive.value || performance.now() < nextRtcRead) return
+  if (!isDesktopRuntime() || rtc.value === null || rtcBusy.value || pollingSuspended.value || performance.now() < nextRtcRead) return
   nextRtcRead = performance.now() + 10000
   if (rtc.value === undefined) {
     await operateRtc({ action: 'rtcStatus', deviceId: lastConnectedId.value })
     if (rtc.value) {
-      nextRtcRead = 0
+      await loadRtcEnabled(pollingGeneration)
       await loadRtcTimezone(pollingGeneration)
+      if (rtcEnabled.value !== false) nextRtcRead = 0
     } else if (rtc.value === null) {
+      rtcEnabled.value = null
       rtcTimezone.value = null
     }
+  } else if (rtcEnabled.value === false) {
+    await operateRtc({ action: 'rtcStatus', deviceId: lastConnectedId.value })
   } else {
     await operateRtc({ action: 'rtcSync', deviceId: lastConnectedId.value, serial: instrument.value?.serialNumber ?? '', automatic: true })
   }
@@ -329,6 +380,7 @@ function stopPolling() {
   rtcOperation++
   rtcBusy.value = false
   rtc.value = undefined
+  rtcEnabled.value = undefined
   rtcTimezone.value = undefined
   rtcError.value = ''
   nextWifiActivity = 0
@@ -350,6 +402,7 @@ function stopPolling() {
   pendingSyncTarget = null
   backgroundWindowSupported.value = null
   flashSessionActive.value = false
+  recorderDownloadActive.value = false
   lastWindowMask = 0
   nextWindowRenewAt = 0
   pendingWindow = undefined
@@ -490,7 +543,7 @@ async function pollMetric(generation: number, kind: MetricKind, revision: number
 
 async function renewBackgroundWindow(generation: number, view: ViewId): Promise<boolean> {
   if (generation !== pollingGeneration || view !== activeView.value ||
-      backgroundWindowSupported.value === false || flashSessionActive.value) return false
+      backgroundWindowSupported.value === false || pollingSuspended.value) return false
   const mask = PAGE_SAMPLING[view].mask
   if (!mask) return false
   // Page-specific readers share the same lease with the main polling loop.
@@ -545,11 +598,11 @@ async function pollLoop(generation: number) {
     // (e.g. Settings/Updates/Flash). When measurement polling is active, traffic
     // already refreshes the device session timer and surfaces link loss.
     const transport = instrument.value?.transport
-    const hasMeasurementPoll = pageCurrent() && !flashSessionActive.value &&
+    const hasMeasurementPoll = pageCurrent() && !pollingSuspended.value &&
       Boolean(plan.spectrum || plan.metrics?.length)
     if (
       (transport === 'Wi-Fi' || transport === 'USB' || transport === 'BLE') &&
-      !flashSessionActive.value &&
+      !pollingSuspended.value &&
       performance.now() >= nextWifiActivity
     ) {
       nextWifiActivity = performance.now() + SESSION_HEARTBEAT_INTERVAL_MS
@@ -564,7 +617,7 @@ async function pollLoop(generation: number) {
         if (generation !== pollingGeneration) return
       }
     }
-    if (pageCurrent() && !flashSessionActive.value) {
+    if (pageCurrent() && !pollingSuspended.value) {
       await renewBackgroundWindow(generation, view)
       if (pageCurrent() && plan.spectrum) {
         const frame = await readLiveSpectrum()
@@ -905,11 +958,13 @@ export function useInstrument() {
     power,
     powerState,
     rtc,
+    rtcEnabled,
     rtcTimezone,
     rtcBusy,
     rtcError,
     syncRtc,
     configureRtc,
+    setRtcEnabled,
     setRtcTimezone,
     spectrum,
     heldFrame,
@@ -937,6 +992,7 @@ export function useInstrument() {
     lastSyncedPage,
     backgroundWindowSupported,
     flashSessionActive,
+    recorderDownloadActive,
     scan,
     connect,
     disconnect,

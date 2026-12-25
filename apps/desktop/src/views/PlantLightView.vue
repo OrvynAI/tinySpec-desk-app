@@ -29,7 +29,15 @@ import { readDevicePlantSessions, readDevicePlantStatus, type PlantRecorderStatu
 const { theme } = useAppearance()
 const { copy, intlLocale, formatNumber, formatFixed } = useI18n()
 const toast = useToast()
-const { connected, lastConnectedId, instrument, power, syncingPage, ensureBackgroundSampling } = useInstrument()
+const {
+  connected,
+  lastConnectedId,
+  instrument,
+  power,
+  syncingPage,
+  recorderDownloadActive,
+  ensureBackgroundSampling,
+} = useInstrument()
 
 const {
   sessions,
@@ -57,6 +65,7 @@ const spectrumTableOpen = ref(false)
 const confirmDeleteOpen = ref(false)
 const confirmDeviceStartOpen = ref(false)
 const deviceBusy = ref(false)
+const deviceDownloadProgress = ref<{ loaded: number; total: number } | null>(null)
 const deviceSupported = ref<boolean | null>(null)
 const devicePlantStatus = ref<PlantRecorderStatus | null>(null)
 const deviceAccepted = ref(false)
@@ -116,11 +125,21 @@ async function readDeviceHistory() {
   if (!identity) return
   const active = () => ticket === deviceOperation && connected.value && lastConnectedId.value === id && instrument.value?.serialNumber === identity
   deviceBusy.value = true
+  deviceDownloadProgress.value = { loaded: 0, total: devicePlantStatus.value?.records ?? 0 }
   deviceRecordError.value = ''
+  recorderDownloadActive.value = true
   try {
-    const records = await readDevicePlantSessions(id, identity, active, (status) => {
-      if (active()) devicePlantStatus.value = status
-    })
+    const records = await readDevicePlantSessions(
+      id,
+      identity,
+      active,
+      (status) => {
+        if (active()) devicePlantStatus.value = status
+      },
+      (loaded, total) => {
+        if (active()) deviceDownloadProgress.value = { loaded, total }
+      },
+    )
     if (records && active()) {
       deviceAccepted.value = false
       if (records.size > 0) {
@@ -133,7 +152,11 @@ async function readDeviceHistory() {
   } catch (cause) {
     if (active()) deviceRecordError.value = String(cause)
   } finally {
-    if (ticket === deviceOperation) deviceBusy.value = false
+    if (ticket === deviceOperation) {
+      deviceBusy.value = false
+      deviceDownloadProgress.value = null
+      recorderDownloadActive.value = false
+    }
   }
 }
 
@@ -155,7 +178,11 @@ async function startDeviceRecording() {
   } catch (cause) {
     if (ticket === deviceOperation) deviceRecordError.value = String(cause)
   } finally {
-    if (ticket === deviceOperation) deviceBusy.value = false
+    if (ticket === deviceOperation) {
+      deviceBusy.value = false
+      deviceDownloadProgress.value = null
+      recorderDownloadActive.value = false
+    }
   }
 }
 
@@ -323,6 +350,8 @@ watch(connected, (isConn) => {
     deviceOperation++
     probeOperation++
     deviceBusy.value = false
+    deviceDownloadProgress.value = null
+    recorderDownloadActive.value = false
     deviceSupported.value = null
     devicePlantStatus.value = null
     deviceRecordError.value = ''
@@ -579,7 +608,30 @@ onUnmounted(() => {
       </header>
       <div class="panel-body device-record-body">
         <div v-if="deviceAccepted" class="banner banner-info" role="status">{{ copy.plant.deviceAccepted }}</div>
-        <div v-else-if="deviceBusy" class="banner banner-info" role="status">{{ copy.plant.reading }}</div>
+        <div v-else-if="deviceBusy" class="download-progress-box" role="status">
+          <div class="download-progress-head">
+            <span>
+              {{
+                deviceDownloadProgress && deviceDownloadProgress.total > 0
+                  ? copy.plant.deviceReadingProgress(deviceDownloadProgress.loaded, deviceDownloadProgress.total)
+                  : copy.plant.reading
+              }}
+            </span>
+            <span v-if="deviceDownloadProgress && deviceDownloadProgress.total > 0" class="mono">
+              {{ Math.min(100, Math.round((deviceDownloadProgress.loaded / deviceDownloadProgress.total) * 100)) }}%
+            </span>
+          </div>
+          <div class="storage-bar">
+            <div
+              class="storage-fill"
+              :style="{
+                width: `${deviceDownloadProgress && deviceDownloadProgress.total > 0
+                  ? Math.min(100, Math.round((deviceDownloadProgress.loaded / deviceDownloadProgress.total) * 100))
+                  : 0}%`,
+              }"
+            ></div>
+          </div>
+        </div>
         <div v-else-if="deviceRecordError" class="banner banner-warning" role="alert">{{ deviceRecordError }}</div>
         <template v-else>
           <p v-if="deviceSupported === true && devicePlantStatus" class="panel-subtitle mono">
@@ -876,6 +928,39 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.storage-bar {
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.storage-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+  transition: width 0.2s ease;
+}
+
+.download-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-alt);
+}
+
+.download-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-primary);
 }
 
 .record-body {

@@ -1,3 +1,4 @@
+use crate::app_update::LocalizedText;
 use crate::measurement::MeasurementState;
 use crate::sdk_package::{
     parse_and_verify_local_package, parse_and_verify_local_paths, percent_decode_header,
@@ -29,6 +30,11 @@ const USB_CHUNK_BYTES: usize = 1024;
 const WIRELESS_CHUNK_BYTES: usize = 236;
 const PROGRESS_EVENT: &str = "firmware-update-progress";
 const LOCAL_SOURCE: &str = "Local";
+const COS_SOURCE: &str = "COS";
+const COS_HOST: &str = "tinspec-1391837347.cos.ap-guangzhou.myqcloud.com";
+const COS_INDEX_URL: &str =
+    "https://tinspec-1391837347.cos.ap-guangzhou.myqcloud.com/firmware/latest.json";
+const COS_INDEX_SCHEMA: &str = "tinyspec.firmware-index.v1";
 
 pub type UpgradeLock = Mutex<()>;
 pub type LocalSdkStore = Mutex<Option<LoadedLocalPackage>>;
@@ -254,7 +260,9 @@ pub struct ReleaseLayoutSummary {
 #[derive(Clone)]
 pub(crate) struct RemoteLayoutVariant {
     pub(crate) layout: &'static str,
-    pub(crate) firmware_dir: String,
+    pub(crate) runtime_url: String,
+    pub(crate) runtime_size: Option<u32>,
+    pub(crate) app_url: String,
     pub(crate) release: SdkRelease,
     pub(crate) profile: SdkProfile,
 }
@@ -283,8 +291,6 @@ pub struct SdkRelease {
     pub(crate) ram_base: u32,
     #[serde(skip)]
     pub(crate) sdk_profile: Option<SdkProfile>,
-    #[serde(skip)]
-    pub(crate) firmware_dir: Option<String>,
     #[serde(skip)]
     pub(crate) remote_variants: Vec<RemoteLayoutVariant>,
 }
@@ -382,6 +388,35 @@ fn emit_progress(
 
 pub(crate) fn is_sha256(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_lowercase_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn parse_runtime_revision(version: &str) -> Option<u32> {
+    let digits = version.trim().strip_prefix('r')?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn check_runtime_no_downgrade(current_version: &str, target_version: &str) -> Result<(), String> {
+    if let (Some(current), Some(target)) = (
+        parse_runtime_revision(current_version),
+        parse_runtime_revision(target_version),
+    ) {
+        if target < current {
+            return Err(format!(
+                "Installed Runtime {current_version}; refusing downgrade to {target_version}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn sha256_matches(bytes: &[u8], expected_hex: &str) -> bool {
@@ -609,15 +644,223 @@ async fn fetch_remote_layout_variant(
         app_id,
         ram_base: app.ram_base,
         sdk_profile: Some(profile.clone()),
-        firmware_dir: Some(firmware_dir.clone()),
         remote_variants: Vec::new(),
     };
+    let runtime_url = format!("{root}/tinyspec_runtime.bin");
+    let app_url = format!("{root}/hello.xapp");
     Ok(RemoteLayoutVariant {
         layout,
-        firmware_dir,
+        runtime_url,
+        runtime_size: None,
+        app_url,
         release: rel,
         profile,
     })
+}
+
+fn deserialize_u32_or_hex<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum IntOrHex {
+        Int(u32),
+        Hex(String),
+    }
+    match IntOrHex::deserialize(deserializer)? {
+        IntOrHex::Int(value) => Ok(value),
+        IntOrHex::Hex(text) => parse_hex(text.trim())
+            .ok_or_else(|| serde::de::Error::custom("expected u32 integer or 0x hex string")),
+    }
+}
+
+#[derive(Deserialize)]
+struct CosFirmwareIndex {
+    schema: String,
+    product: String,
+    target: String,
+    channel: String,
+    latest: Option<String>,
+    releases: Vec<CosReleaseRecord>,
+}
+
+#[derive(Deserialize)]
+struct CosReleaseRecord {
+    id: String,
+    sdk_version: String,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    notes: Option<LocalizedText>,
+    #[serde(default)]
+    variants: Vec<CosVariant>,
+}
+
+#[derive(Deserialize)]
+struct CosVariant {
+    layout: String,
+    profile: SdkProfile,
+    profile_id: u32,
+    boot_profile_id: u32,
+    ram_base: u32,
+    runtime_version: String,
+    #[serde(deserialize_with = "deserialize_u32_or_hex")]
+    app_id: u32,
+    app_version: u32,
+    #[serde(deserialize_with = "deserialize_u32_or_hex")]
+    min_runtime_api: u32,
+    runtime: CosRuntimeDownload,
+    app: CosAppDownload,
+}
+
+#[derive(Deserialize)]
+struct CosRuntimeDownload {
+    url: String,
+    size: u32,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct CosAppDownload {
+    url: String,
+    size: u32,
+    sha256: String,
+    runtime_sha256: String,
+}
+
+fn is_valid_cos_download_url(raw: &str, expected_ext: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str() == Some(COS_HOST)
+        && url.path().ends_with(expected_ext)
+}
+
+fn parse_cos_firmware_index(bytes: &[u8]) -> Result<SdkRelease, &'static str> {
+    let index: CosFirmwareIndex = serde_json::from_slice(bytes).map_err(|_| "metadata")?;
+    if index.schema != COS_INDEX_SCHEMA
+        || index.product != "tinySpec"
+        || index.target != "tinyspec-c3"
+        || index.channel != "stable"
+    {
+        return Err("metadata");
+    }
+    let Some(latest_id) = index.latest.as_deref() else {
+        return Err("noUpdates");
+    };
+    let record = index
+        .releases
+        .into_iter()
+        .find(|entry| entry.id == latest_id)
+        .ok_or("metadata")?;
+    if !is_safe_tag(&record.id) || !is_safe_tag(&record.sdk_version) || record.variants.is_empty() {
+        return Err("metadata");
+    }
+
+    let mut seen_layouts = Vec::new();
+    let mut remote_variants = Vec::new();
+    for variant in record.variants {
+        let layout: &'static str = match variant.layout.as_str() {
+            "legacy" => "legacy",
+            "ble-v2" => "ble-v2",
+            _ => continue,
+        };
+        if seen_layouts.contains(&layout) {
+            return Err("metadata");
+        }
+        if variant.profile.resolved_layout() != layout
+            || validate_audited_layout(&variant.profile, layout).is_err()
+            || variant.profile_id != variant.profile.profile_id
+            || variant.boot_profile_id != variant.profile.boot_profile_id
+            || parse_runtime_revision(&variant.runtime_version).is_none()
+            || variant.app_id == 0
+            || variant.min_runtime_api == 0
+            || !is_valid_cos_download_url(&variant.runtime.url, ".bin")
+            || variant.runtime.size < 24
+            || variant.runtime.size > variant.profile.runtime_region_size
+            || (variant.runtime.size as usize) > MAX_RUNTIME_BYTES
+            || !is_lowercase_sha256(&variant.runtime.sha256)
+            || !is_valid_cos_download_url(&variant.app.url, ".xapp")
+            || !(76..=MAX_APP_BYTES as u32).contains(&variant.app.size)
+            || !is_lowercase_sha256(&variant.app.sha256)
+            || variant.app.runtime_sha256 != variant.runtime.sha256
+        {
+            return Err("metadata");
+        }
+        seen_layouts.push(layout);
+        let min_runtime_api = format!("0x{:08x}", variant.min_runtime_api);
+        let api_version = variant.profile.api_version;
+        let rel = SdkRelease {
+            tag: record.id.clone(),
+            name: record.notes.as_ref().and_then(LocalizedText::preferred_text),
+            published_at: record.published_at.clone(),
+            release_url: COS_INDEX_URL.to_string(),
+            runtime_version: variant.runtime_version,
+            runtime_sha256: variant.runtime.sha256,
+            app_version: variant.app_version,
+            min_runtime_api,
+            api_version,
+            boot_profile_id: variant.boot_profile_id,
+            profile: variant.profile_id,
+            package_bytes: variant.app.size,
+            package_sha256: variant.app.sha256,
+            layouts: vec![ReleaseLayoutSummary {
+                layout: layout.to_string(),
+                boot_profile_id: variant.boot_profile_id,
+                package_bytes: variant.app.size,
+            }],
+            app_id: variant.app_id,
+            ram_base: variant.ram_base,
+            sdk_profile: Some(variant.profile.clone()),
+            remote_variants: Vec::new(),
+        };
+        remote_variants.push(RemoteLayoutVariant {
+            layout,
+            runtime_url: variant.runtime.url,
+            runtime_size: Some(variant.runtime.size),
+            app_url: variant.app.url,
+            release: rel,
+            profile: variant.profile,
+        });
+    }
+
+    if remote_variants.is_empty() {
+        return Err("metadata");
+    }
+
+    // Keep legacy first when both layouts are present for consistent display ordering.
+    remote_variants.sort_by_key(|v| if v.layout == "legacy" { 0u8 } else { 1u8 });
+
+    let first_rt = &remote_variants[0].release.runtime_version;
+    let first_app = remote_variants[0].release.app_version;
+    let first_api = remote_variants[0].release.api_version;
+    if remote_variants.iter().any(|v| {
+        &v.release.runtime_version != first_rt
+            || v.release.app_version != first_app
+            || v.release.api_version != first_api
+    }) {
+        return Err("metadata");
+    }
+
+    let summaries = remote_variants
+        .iter()
+        .map(|v| ReleaseLayoutSummary {
+            layout: v.layout.to_string(),
+            boot_profile_id: v.release.boot_profile_id,
+            package_bytes: v.release.package_bytes,
+        })
+        .collect();
+    let mut primary = remote_variants[0].release.clone();
+    primary.layouts = summaries;
+    primary.remote_variants = remote_variants;
+    Ok(primary)
+}
+
+async fn lookup_cos(client: &Client) -> Result<SdkRelease, &'static str> {
+    let bytes = metadata_bytes(client, COS_INDEX_URL).await?;
+    parse_cos_firmware_index(&bytes)
 }
 
 async fn lookup(client: &Client, repository: &Repository) -> Result<SdkRelease, &'static str> {
@@ -705,7 +948,8 @@ fn allowed_url(url: &Url) -> bool {
         && matches!(
             url.host_str(),
             Some(
-                "api.github.com"
+                COS_HOST
+                    | "api.github.com"
                     | "github.com"
                     | "raw.githubusercontent.com"
                     | "gitee.com"
@@ -729,8 +973,29 @@ fn repository_client() -> Result<Client, String> {
         .map_err(|error| error.to_string())
 }
 
+async fn cos_status(client: &Client) -> RepositoryStatus {
+    match lookup_cos(client).await {
+        Ok(release) => RepositoryStatus {
+            name: COS_SOURCE,
+            release: Some(release),
+            error: None,
+        },
+        Err(error) => RepositoryStatus {
+            name: COS_SOURCE,
+            release: None,
+            error: Some(error),
+        },
+    }
+}
+
 #[tauri::command]
-pub async fn check_sdk_releases() -> Result<[RepositoryStatus; 2], String> {
+pub async fn check_cos_release() -> Result<RepositoryStatus, String> {
+    let client = repository_client()?;
+    Ok(cos_status(&client).await)
+}
+
+#[tauri::command]
+pub async fn check_sdk_releases() -> Result<[RepositoryStatus; 3], String> {
     let client = repository_client()?;
     async fn status(client: &Client, repository: &Repository) -> RepositoryStatus {
         match lookup(client, repository).await {
@@ -746,11 +1011,12 @@ pub async fn check_sdk_releases() -> Result<[RepositoryStatus; 2], String> {
             },
         }
     }
-    let (github, gitee) = tokio::join!(
+    let (cos, github, gitee) = tokio::join!(
+        cos_status(&client),
         status(&client, &REPOSITORIES[0]),
         status(&client, &REPOSITORIES[1])
     );
-    Ok([github, gitee])
+    Ok([cos, gitee, github])
 }
 
 fn open_external_url(url: &str) -> Result<(), String> {
@@ -770,6 +1036,9 @@ fn open_external_url(url: &str) -> Result<(), String> {
 
 #[tauri::command]
 pub fn open_sdk_releases(source: &str) -> Result<(), String> {
+    if source == COS_SOURCE {
+        return open_external_url(COS_INDEX_URL);
+    }
     let url = REPOSITORIES
         .iter()
         .find(|repository| repository.name == source)
@@ -1132,20 +1401,20 @@ pub(crate) fn validate_app_package_header(
 
 async fn download_package(
     client: &Client,
-    repository: &Repository,
+    url: &str,
     release: &SdkRelease,
-    firmware_dir: &str,
     caps: u32,
 ) -> Result<Vec<u8>, String> {
+    let parsed = Url::parse(url).map_err(|_| "Invalid SDK package URL".to_string())?;
+    if !allowed_url(&parsed) {
+        return Err("Refusing to download SDK package from untrusted host".into());
+    }
     let expected = release.package_bytes as usize;
     if !(76..=MAX_APP_BYTES).contains(&expected) {
         return Err("Unexpected SDK package size".into());
     }
     let mut response = client
-        .get(format!(
-            "{}/{}/{firmware_dir}/hello.xapp",
-            repository.files, release.tag
-        ))
+        .get(parsed)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -1163,27 +1432,38 @@ async fn download_package(
 
 async fn download_runtime_binary(
     client: &Client,
-    repository: &Repository,
+    url: &str,
+    expected_size: Option<u32>,
     release: &SdkRelease,
     profile: &SdkProfile,
-    firmware_dir: &str,
 ) -> Result<Vec<u8>, String> {
+    let parsed = Url::parse(url).map_err(|_| "Invalid Runtime binary URL".to_string())?;
+    if !allowed_url(&parsed) {
+        return Err("Refusing to download Runtime binary from untrusted host".into());
+    }
     let max_bytes = (profile.runtime_region_size as usize).min(MAX_RUNTIME_BYTES);
+    let limit = match expected_size {
+        Some(size) if (size as usize) <= max_bytes => size as usize,
+        Some(_) => return Err("Runtime binary exceeds the device Runtime Flash region".into()),
+        None => max_bytes,
+    };
     let mut response = client
-        .get(format!(
-            "{}/{}/{firmware_dir}/tinyspec_runtime.bin",
-            repository.files, release.tag
-        ))
+        .get(parsed)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|error| error.to_string())?;
     let mut binary = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if chunk.len() > max_bytes.saturating_sub(binary.len()) {
-            return Err("Runtime binary exceeds the device Runtime Flash region".into());
+        if chunk.len() > limit.saturating_sub(binary.len()) {
+            return Err("Runtime binary exceeds the manifest or Runtime Flash region".into());
         }
         binary.extend_from_slice(&chunk);
+    }
+    if let Some(size) = expected_size {
+        if binary.len() != size as usize {
+            return Err("Runtime binary size does not match the verified manifest".into());
+        }
     }
     if !sha256_matches(&binary, &release.runtime_sha256) {
         return Err("Runtime binary SHA-256 does not match the verified SDK manifest".into());
@@ -1604,7 +1884,9 @@ pub async fn list_usb_update_targets(
 struct SelectedRelease<'a> {
     source: &'a ResolvedReleaseSource,
     layout: &'static str,
-    firmware_dir: String,
+    runtime_url: Option<String>,
+    runtime_size: Option<u32>,
+    app_url: Option<String>,
     release: SdkRelease,
     profile: SdkProfile,
     local_runtime: Option<&'a [u8]>,
@@ -1614,15 +1896,17 @@ struct SelectedRelease<'a> {
 impl SelectedRelease<'_> {
     async fn load_runtime(&self) -> Result<Vec<u8>, String> {
         match self.source {
-            ResolvedReleaseSource::Remote {
-                client, repository, ..
-            } => {
+            ResolvedReleaseSource::Remote { client, .. } => {
+                let url = self
+                    .runtime_url
+                    .as_deref()
+                    .ok_or_else(|| "Missing Runtime download URL".to_string())?;
                 download_runtime_binary(
                     client,
-                    repository,
+                    url,
+                    self.runtime_size,
                     &self.release,
                     &self.profile,
-                    &self.firmware_dir,
                 )
                 .await
             }
@@ -1642,9 +1926,13 @@ impl SelectedRelease<'_> {
 
     async fn load_app(&self, caps: u32) -> Result<Vec<u8>, String> {
         match self.source {
-            ResolvedReleaseSource::Remote {
-                client, repository, ..
-            } => download_package(client, repository, &self.release, &self.firmware_dir, caps).await,
+            ResolvedReleaseSource::Remote { client, .. } => {
+                let url = self
+                    .app_url
+                    .as_deref()
+                    .ok_or_else(|| "Missing App download URL".to_string())?;
+                download_package(client, url, &self.release, caps).await
+            }
             ResolvedReleaseSource::Local(_) => {
                 let package = self.local_app.ok_or_else(|| {
                     "The loaded local package does not contain an App binary for this layout"
@@ -1660,7 +1948,6 @@ impl SelectedRelease<'_> {
 enum ResolvedReleaseSource {
     Remote {
         client: Client,
-        repository: &'static Repository,
         release: SdkRelease,
     },
     Local(LoadedLocalPackage),
@@ -1716,29 +2003,16 @@ impl ResolvedReleaseSource {
                     return Ok(SelectedRelease {
                         source: self,
                         layout: variant.layout,
-                        firmware_dir: variant.firmware_dir.clone(),
+                        runtime_url: Some(variant.runtime_url.clone()),
+                        runtime_size: variant.runtime_size,
+                        app_url: Some(variant.app_url.clone()),
                         release: variant.release.clone(),
                         profile: variant.profile.clone(),
                         local_runtime: None,
                         local_app: None,
                     });
                 }
-                let profile = release
-                    .sdk_profile
-                    .clone()
-                    .ok_or_else(|| "Missing SDK profile metadata".to_string())?;
-                Ok(SelectedRelease {
-                    source: self,
-                    layout: profile.resolved_layout(),
-                    firmware_dir: release
-                        .firmware_dir
-                        .clone()
-                        .unwrap_or_else(|| "firmware".into()),
-                    release: release.clone(),
-                    profile,
-                    local_runtime: None,
-                    local_app: None,
-                })
+                Err("Missing remote firmware download variant".into())
             }
             Self::Local(local) => {
                 if local.variants.len() != 1 {
@@ -1757,12 +2031,9 @@ impl ResolvedReleaseSource {
                 Ok(SelectedRelease {
                     source: self,
                     layout: profile.resolved_layout(),
-                    firmware_dir: variant
-                        .info
-                        .release
-                        .firmware_dir
-                        .clone()
-                        .unwrap_or_else(|| "firmware".into()),
+                    runtime_url: None,
+                    runtime_size: None,
+                    app_url: None,
                     release: variant.info.release.clone(),
                     profile,
                     local_runtime: variant.runtime_binary.as_deref(),
@@ -1793,7 +2064,9 @@ impl ResolvedReleaseSource {
                         return Ok(SelectedRelease {
                             source: self,
                             layout: variant.layout,
-                            firmware_dir: variant.firmware_dir.clone(),
+                            runtime_url: Some(variant.runtime_url.clone()),
+                            runtime_size: variant.runtime_size,
+                            app_url: Some(variant.app_url.clone()),
                             release: variant.release.clone(),
                             profile: variant.profile.clone(),
                             local_runtime: None,
@@ -1817,23 +2090,7 @@ impl ResolvedReleaseSource {
                             .into()
                     }));
                 }
-                let profile = release
-                    .sdk_profile
-                    .clone()
-                    .ok_or_else(|| "Missing SDK profile metadata".to_string())?;
-                let _ = validate_usb_boot_contract(info, identity, &profile)?;
-                Ok(SelectedRelease {
-                    source: self,
-                    layout: profile.resolved_layout(),
-                    firmware_dir: release
-                        .firmware_dir
-                        .clone()
-                        .unwrap_or_else(|| "firmware".into()),
-                    release: release.clone(),
-                    profile,
-                    local_runtime: None,
-                    local_app: None,
-                })
+                Err("Missing remote firmware download variants".into())
             }
             Self::Local(local) => {
                 let variant = local.select_for_device(info, identity)?;
@@ -1846,12 +2103,9 @@ impl ResolvedReleaseSource {
                 Ok(SelectedRelease {
                     source: self,
                     layout: profile.resolved_layout(),
-                    firmware_dir: variant
-                        .info
-                        .release
-                        .firmware_dir
-                        .clone()
-                        .unwrap_or_else(|| "firmware".into()),
+                    runtime_url: None,
+                    runtime_size: None,
+                    app_url: None,
                     release: variant.info.release.clone(),
                     profile,
                     local_runtime: variant.runtime_binary.as_deref(),
@@ -1873,6 +2127,13 @@ async fn resolve_release_source(
             .ok_or_else(|| "No local SDK release package is loaded. Upload one first.".to_string())?;
         return Ok(ResolvedReleaseSource::Local(local));
     }
+    if source == COS_SOURCE {
+        let client = repository_client()?;
+        let release = lookup_cos(&client)
+            .await
+            .map_err(|error| format!("COS firmware lookup failed ({error})"))?;
+        return Ok(ResolvedReleaseSource::Remote { client, release });
+    }
     let repository = REPOSITORIES
         .iter()
         .find(|entry| entry.name == source)
@@ -1881,11 +2142,7 @@ async fn resolve_release_source(
     let release = lookup(&client, repository)
         .await
         .map_err(|error| format!("SDK lookup failed ({error})"))?;
-    Ok(ResolvedReleaseSource::Remote {
-        client,
-        repository,
-        release,
-    })
+    Ok(ResolvedReleaseSource::Remote { client, release })
 }
 
 #[tauri::command]
@@ -1936,6 +2193,9 @@ pub async fn install_sdk_runtime_usb(
     let profile = selected.profile.clone();
     let layout = selected.layout;
     let boot_id = validate_usb_boot_contract(&info, &identity, &profile)?;
+    if boot_id.mode == 2 {
+        check_runtime_no_downgrade(&boot_id.version, &release.runtime_version)?;
+    }
     let initial_serial = link
         .exchange(0x04, &[], Duration::from_secs(3))
         .await
@@ -2766,6 +3026,9 @@ async fn run_ble_runtime_update(
             if !supports_ble_runtime_return(&selected.release.runtime_version) {
                 return Err("BLE-only Runtime updates require a destination r91+ with BLE return verification; select a matching r91+ local package".into());
             }
+            if let Some(current_version) = cstr_ascii(&snapshot[28..60]) {
+                check_runtime_no_downgrade(&current_version, &selected.release.runtime_version)?;
+            }
             progress("downloading", 0, 0);
             let binary = selected.load_runtime().await?; // Fully checked before changing mode.
             let checked = ble_snapshot(&runtime).await?;
@@ -3116,7 +3379,6 @@ mod tests {
             app_id: 0x1001,
             ram_base: 1070224112,
             sdk_profile: None,
-            firmware_dir: None,
             remote_variants: Vec::new(),
         };
         let mut info = [0u8; 60];
@@ -3322,10 +3584,187 @@ mod tests {
         assert!(check_iap_protection_payload(&make_prot(2, 0, 0x0330, 0, 0), "ble-v2", true).is_err());
     }
 
+    #[test]
+    fn parses_cos_firmware_index_empty_and_dual_layout_and_rejects_invalid() {
+        // 1. Initial unpublished index -> "noUpdates"
+        let empty_index = br#"{
+            "schema": "tinyspec.firmware-index.v1",
+            "product": "tinySpec",
+            "target": "tinyspec-c3",
+            "channel": "stable",
+            "latest": null,
+            "releases": []
+        }"#;
+        assert_eq!(parse_cos_firmware_index(empty_index).err(), Some("noUpdates"));
+
+        // 2. Valid dual-layout index with integer contract IDs
+        let rt_legacy_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let app_legacy_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let rt_ble_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let app_ble_sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let valid_index = format!(
+            r#"{{
+                "schema": "tinyspec.firmware-index.v1",
+                "product": "tinySpec",
+                "target": "tinyspec-c3",
+                "channel": "stable",
+                "latest": "v2.3",
+                "releases": [{{
+                    "id": "v2.3",
+                    "sdk_version": "v2.3",
+                    "published_at": "2026-12-25T10:00:00Z",
+                    "notes": "COS test release",
+                    "validation": {{ "boards": ["tinyspec-c3"] }},
+                    "variants": [
+                        {{
+                            "layout": "ble-v2",
+                            "profile": {{
+                                "layout": "ble-v2",
+                                "profile_id": 1414742917,
+                                "boot_profile_id": 1414742917,
+                                "compatible_boot_profiles": [],
+                                "legacy_identity_profiles": {{}},
+                                "iap_partition_size": 458752,
+                                "runtime_address": 589824,
+                                "runtime_partition_size": 3604480,
+                                "runtime_region_size": 2097152,
+                                "app_region_offset": 2097152,
+                                "app_region_size": 1507328,
+                                "api_version": 65592
+                            }},
+                            "profile_id": 1414742917,
+                            "boot_profile_id": 1414742917,
+                            "ram_base": 1070224112,
+                            "runtime_version": "r95",
+                            "app_id": 4097,
+                            "app_version": 168,
+                            "min_runtime_api": 65592,
+                            "runtime": {{
+                                "url": "https://{COS_HOST}/firmware/releases/v2.3/ble-v2/tinyspec_runtime.bin",
+                                "size": 912345,
+                                "sha256": "{rt_ble_sha}"
+                            }},
+                            "app": {{
+                                "url": "https://{COS_HOST}/firmware/releases/v2.3/ble-v2/hello.xapp",
+                                "size": 326705,
+                                "sha256": "{app_ble_sha}",
+                                "runtime_sha256": "{rt_ble_sha}"
+                            }}
+                        }},
+                        {{
+                            "layout": "legacy",
+                            "profile": {{
+                                "layout": "legacy",
+                                "profile_id": 1414742915,
+                                "boot_profile_id": 1414742890,
+                                "compatible_boot_profiles": [1414742876],
+                                "legacy_identity_profiles": {{}},
+                                "iap_partition_size": 196608,
+                                "runtime_address": 393216,
+                                "runtime_partition_size": 3801088,
+                                "runtime_region_size": 1572864,
+                                "app_region_offset": 1572864,
+                                "app_region_size": 2228224,
+                                "api_version": 65592
+                            }},
+                            "profile_id": 1414742915,
+                            "boot_profile_id": 1414742890,
+                            "ram_base": 1070224112,
+                            "runtime_version": "r95",
+                            "app_id": 4097,
+                            "app_version": 168,
+                            "min_runtime_api": 65592,
+                            "runtime": {{
+                                "url": "https://{COS_HOST}/firmware/releases/v2.3/legacy/tinyspec_runtime.bin",
+                                "size": 880123,
+                                "sha256": "{rt_legacy_sha}"
+                            }},
+                            "app": {{
+                                "url": "https://{COS_HOST}/firmware/releases/v2.3/legacy/hello.xapp",
+                                "size": 326705,
+                                "sha256": "{app_legacy_sha}",
+                                "runtime_sha256": "{rt_legacy_sha}"
+                            }}
+                        }}
+                    ]
+                }}]
+            }}"#
+        );
+        let parsed = parse_cos_firmware_index(valid_index.as_bytes()).expect("valid COS index");
+        assert_eq!(parsed.tag, "v2.3");
+        assert_eq!(parsed.runtime_version, "r95");
+        assert_eq!(parsed.app_version, 168);
+        assert_eq!(parsed.min_runtime_api, "0x00010038");
+        assert_eq!(parsed.app_id, 0x1001);
+        assert_eq!(parsed.layouts.len(), 2);
+        assert_eq!(parsed.layouts[0].layout, "legacy");
+        assert_eq!(parsed.layouts[1].layout, "ble-v2");
+        assert_eq!(parsed.remote_variants.len(), 2);
+        assert_eq!(parsed.remote_variants[0].runtime_size, Some(880123));
+        assert_eq!(parsed.remote_variants[1].runtime_size, Some(912345));
+
+        // 2b. Bilingual notes object + structured changelog (matches live COS firmware v2.3+)
+        let localized_index = valid_index.replace(
+            r#""notes": "COS test release""#,
+            r#""notes": { "zh-CN": "中文固件说明", "en": "English firmware notes" }, "changelog": { "added": [] }, "upgrade_notes": [{ "zh-CN": "先升级 Runtime", "en": "Upgrade Runtime first" }], "known_issues": []"#,
+        );
+        let parsed_localized =
+            parse_cos_firmware_index(localized_index.as_bytes()).expect("localized COS index");
+        assert_eq!(parsed_localized.tag, "v2.3");
+        assert_eq!(parsed_localized.name.as_deref(), Some("中文固件说明"));
+        assert_eq!(parsed_localized.layouts.len(), 2);
+
+        // 3. Reject unknown schema, wrong host, wrong extension, mismatched runtime_sha256
+        assert_eq!(
+            parse_cos_firmware_index(
+                valid_index
+                    .replace("tinyspec.firmware-index.v1", "tinyspec.firmware-index.v2")
+                    .as_bytes()
+            )
+            .err(),
+            Some("metadata")
+        );
+        assert_eq!(
+            parse_cos_firmware_index(
+                valid_index
+                    .replace(COS_HOST, "evil.example.com")
+                    .as_bytes()
+            )
+            .err(),
+            Some("metadata")
+        );
+        assert_eq!(
+            parse_cos_firmware_index(
+                valid_index
+                    .replace("hello.xapp", "hello.bin")
+                    .as_bytes()
+            )
+            .err(),
+            Some("metadata")
+        );
+        assert_eq!(
+            parse_cos_firmware_index(
+                valid_index
+                    .replace(&format!(r#""runtime_sha256": "{rt_ble_sha}""#), &format!(r#""runtime_sha256": "{rt_legacy_sha}""#))
+                    .as_bytes()
+            )
+            .err(),
+            Some("metadata")
+        );
+    }
+
+    #[test]
+    fn runtime_downgrade_guard_compares_numeric_revisions() {
+        assert!(check_runtime_no_downgrade("r95", "r94").is_err());
+        assert!(check_runtime_no_downgrade("r100", "r99").is_err());
+        assert!(check_runtime_no_downgrade("r95", "r95").is_ok());
+        assert!(check_runtime_no_downgrade("r95", "r100").is_ok());
+    }
+
     #[tokio::test]
     #[ignore = "contacts the public SDK repositories"]
     async fn public_sdk_mirrors_publish_matching_metadata() {
-        let [github, gitee] = check_sdk_releases().await.unwrap();
+        let [_cos, gitee, github] = check_sdk_releases().await.unwrap();
         assert!(
             github.release.is_some(),
             "GitHub SDK error: {:?}",

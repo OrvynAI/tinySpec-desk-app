@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import {
+  ArrowUpCircle,
   Battery,
   BatteryCharging,
   Cable,
   ChevronDown,
+  DownloadCloud,
   Monitor,
   MonitorSmartphone,
   Moon,
   Plug,
+  Settings,
   Sun,
   Wifi,
   Bluetooth,
@@ -20,12 +23,14 @@ import { useAppearance, type Appearance } from '../composables/useAppearance'
 import { useI18n } from '../composables/useI18n'
 import { useInstrument } from '../composables/useInstrument'
 import { useToast } from '../composables/useToast'
+import { useUpdates } from '../composables/useUpdates'
 
 const { appearance, theme, setAppearance } = useAppearance()
 const brandLogoSrc = computed(() => (theme.value === 'dark' ? tinyspecLogoDark : tinyspecLogoLight))
 const { locale, copy, setLocale, formatNumber } = useI18n()
 const toast = useToast()
 const {
+  activeView,
   phase,
   connected,
   devices,
@@ -35,6 +40,7 @@ const {
   drawerOpen,
   autoSyncPage,
 } = useInstrument()
+const { appSettingsOpen, appUpdate, firmwareReminder, openAppUpdateDialog } = useUpdates()
 
 function toggleAutoSync() {
   autoSyncPage.value = !autoSyncPage.value
@@ -78,6 +84,28 @@ const appearanceOptions: { value: Appearance; icon: typeof Monitor }[] = [
     </div>
 
     <div class="topbar-controls">
+      <!-- Software update reminder pill -->
+      <button
+        v-if="appUpdate?.updateAvailable && appUpdate.release"
+        type="button"
+        class="btn btn-sm update-pill update-pill-app"
+        @click="openAppUpdateDialog"
+      >
+        <ArrowUpCircle :size="14" aria-hidden="true" />
+        <span class="hide-xs">{{ copy.updates.appUpdate.topBarPill(appUpdate.release.version) }}</span>
+      </button>
+
+      <!-- Firmware update reminder pill -->
+      <button
+        v-if="firmwareReminder"
+        type="button"
+        class="btn btn-sm update-pill update-pill-fw"
+        @click="activeView = 'updates'"
+      >
+        <DownloadCloud :size="14" aria-hidden="true" />
+        <span class="hide-xs">{{ copy.updates.firmwareReminder.topBarPill(firmwareReminder.tag) }}</span>
+      </button>
+
       <!-- Optional instrument screen sync toggle -->
       <button
         type="button"
@@ -165,6 +193,24 @@ const appearanceOptions: { value: Appearance; icon: typeof Monitor }[] = [
           <component :is="item.icon" :size="14" aria-hidden="true" />
         </button>
       </div>
+
+      <!-- Desktop Software Settings Trigger (top-right, outside instrument nav rail) -->
+      <button
+        type="button"
+        class="btn btn-sm btn-icon app-settings-btn"
+        :class="{ 'btn-soft': appSettingsOpen }"
+        :aria-expanded="appSettingsOpen"
+        :title="copy.updates.appUpdate.settingsTooltip"
+        :aria-label="copy.updates.appUpdate.settingsTooltip"
+        @click="appSettingsOpen = !appSettingsOpen"
+      >
+        <Settings :size="15" aria-hidden="true" />
+        <span
+          v-if="appUpdate?.updateAvailable"
+          class="settings-update-dot"
+          aria-hidden="true"
+        ></span>
+      </button>
     </div>
   </header>
 </template>
@@ -333,6 +379,38 @@ const appearanceOptions: { value: Appearance; icon: typeof Monitor }[] = [
 }
 
 .sync-state-dot[data-on="true"] {
+  background: var(--accent);
+}
+
+.update-pill {
+  gap: 5px;
+  border-radius: var(--radius-pill);
+  font-weight: 600;
+}
+
+.update-pill-app {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.update-pill-fw {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.app-settings-btn {
+  position: relative;
+}
+
+.settings-update-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
   background: var(--accent);
 }
 
